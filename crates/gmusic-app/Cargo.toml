@@ -1,0 +1,22 @@
+[package]
+name = "gmusic-app"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+adw.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+gio.workspace = true
+glib.workspace = true
+gmusic-core = { path = "../gmusic-core" }
+gmusic-sources = { path = "../gmusic-sources" }
+gstreamer.workspace = true
+gtk.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

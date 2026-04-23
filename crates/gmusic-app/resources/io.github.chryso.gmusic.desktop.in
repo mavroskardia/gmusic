@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=GMusic
+Comment=Minimal GNOME music player for local and network libraries
+Exec=gmusic-app
+Icon=io.github.chryso.gmusic
+Terminal=false
+Type=Application
+Categories=Audio;Music;Player;GTK;
+Keywords=Music;Audio;Player;DLNA;Samba;NAS;

@@ -1,0 +1,15 @@
+[package]
+name = "gmusic-sources"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+gmusic-core = { path = "../gmusic-core" }
+lofty.workspace = true
+sha2.workspace = true
+walkdir.workspace = true
