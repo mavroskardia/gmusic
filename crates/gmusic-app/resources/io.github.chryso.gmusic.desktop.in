@@ -3,6 +3,7 @@ Name=GMusic
 Comment=Minimal GNOME music player for local and network libraries
 Exec=gmusic-app
 Icon=io.github.chryso.gmusic
+StartupWMClass=io.github.chryso.gmusic
 Terminal=false
 Type=Application
 Categories=Audio;Music;Player;GTK;

@@ -4,17 +4,19 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use chrono::Utc;
 use gmusic_core::{
     BrowseFilter, BrowseItem, CatalogRepository, LyricsProvenance, LyricsRecord, MusicSource,
-    Playlist, RepositoryPaths, SourceKind, Track, source_name_from_path,
+    PlaybackMode, Playlist, RepeatMode, RepositoryPaths, SourceKind, Track, source_name_from_path,
 };
 use gmusic_sources::{LocalSource, MountedSmbSource};
 use gstreamer::prelude::{ElementExt, ElementExtManual};
 use gtk::{Align, Orientation, gio, glib};
+use rand::rng;
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -25,10 +27,68 @@ const MAX_DISPLAY_LYRICS_CHARS: usize = 16_000;
 const VISUALIZER_BANDS: usize = 24;
 const RAW_SPECTRUM_BANDS: usize = 128;
 const VISUALIZER_MIN_HZ: f32 = 20.0;
-const VISUALIZER_MAX_HZ: f32 = 20_000.0;
 const DEFAULT_NYQUIST_HZ: f32 = 22_050.0;
-const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_millis(120);
+const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_millis(45);
+const VISUALIZER_INTERVAL_MS: u64 = 45;
 const UI_PREFERENCES_FILE: &str = "ui-preferences.json";
+const APP_ID: &str = "io.github.chryso.gmusic";
+const APP_NAME: &str = "GMusic";
+const MPRIS_BUS_NAME: &str = "org.mpris.MediaPlayer2.io.github.chryso.gmusic";
+const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
+const MPRIS_ROOT_INTERFACE: &str = "org.mpris.MediaPlayer2";
+const MPRIS_PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
+const DBUS_PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
+const GNOME_MEDIA_KEYS_NAME: &str = "org.gnome.SettingsDaemon.MediaKeys";
+const GNOME_MEDIA_KEYS_PATH: &str = "/org/gnome/SettingsDaemon/MediaKeys";
+const GNOME_MEDIA_KEYS_INTERFACE: &str = "org.gnome.SettingsDaemon.MediaKeys";
+const DESKTOP_SYNC_INTERVAL: Duration = Duration::from_millis(200);
+const MPRIS_XML: &str = r#"
+<node>
+  <interface name='org.mpris.MediaPlayer2'>
+    <method name='Raise'/>
+    <method name='Quit'/>
+    <property name='CanQuit' type='b' access='read'/>
+    <property name='CanRaise' type='b' access='read'/>
+    <property name='HasTrackList' type='b' access='read'/>
+    <property name='Identity' type='s' access='read'/>
+    <property name='DesktopEntry' type='s' access='read'/>
+    <property name='SupportedUriSchemes' type='as' access='read'/>
+    <property name='SupportedMimeTypes' type='as' access='read'/>
+  </interface>
+  <interface name='org.mpris.MediaPlayer2.Player'>
+    <method name='Next'/>
+    <method name='Previous'/>
+    <method name='Pause'/>
+    <method name='PlayPause'/>
+    <method name='Stop'/>
+    <method name='Play'/>
+    <method name='Seek'>
+      <arg direction='in' name='Offset' type='x'/>
+    </method>
+    <method name='SetPosition'>
+      <arg direction='in' name='TrackId' type='o'/>
+      <arg direction='in' name='Position' type='x'/>
+    </method>
+    <signal name='Seeked'>
+      <arg name='Position' type='x'/>
+    </signal>
+    <property name='PlaybackStatus' type='s' access='read'/>
+    <property name='LoopStatus' type='s' access='read'/>
+    <property name='Rate' type='d' access='read'/>
+    <property name='Shuffle' type='b' access='read'/>
+    <property name='Metadata' type='a{sv}' access='read'/>
+    <property name='Position' type='x' access='read'/>
+    <property name='MinimumRate' type='d' access='read'/>
+    <property name='MaximumRate' type='d' access='read'/>
+    <property name='CanGoNext' type='b' access='read'/>
+    <property name='CanGoPrevious' type='b' access='read'/>
+    <property name='CanPlay' type='b' access='read'/>
+    <property name='CanPause' type='b' access='read'/>
+    <property name='CanSeek' type='b' access='read'/>
+    <property name='CanControl' type='b' access='read'/>
+  </interface>
+</node>
+"#;
 
 pub fn build(app: &adw::Application) -> anyhow::Result<adw::ApplicationWindow> {
     install_app_css();
@@ -76,7 +136,12 @@ enum PlayerCommand {
     Play(String),
     Pause,
     Resume,
+    Stop,
     Seek(Duration),
+    SetUpcoming {
+        uri: Option<String>,
+        crossfade_duration: Duration,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +156,7 @@ struct PlaybackSnapshot {
 enum PlaybackEvent {
     Snapshot(PlaybackSnapshot),
     Ended,
+    CrossfadeStarted,
     Error(String),
 }
 
@@ -106,6 +172,8 @@ enum ThemePreference {
 struct UiPreferences {
     #[serde(default)]
     theme_preference: ThemePreference,
+    #[serde(default = "default_crossfade_seconds")]
+    crossfade_seconds: u8,
 }
 
 impl Default for ThemePreference {
@@ -118,8 +186,13 @@ impl Default for UiPreferences {
     fn default() -> Self {
         Self {
             theme_preference: ThemePreference::System,
+            crossfade_seconds: default_crossfade_seconds(),
         }
     }
+}
+
+fn default_crossfade_seconds() -> u8 {
+    6
 }
 
 impl GstPlayer {
@@ -127,24 +200,16 @@ impl GstPlayer {
         let (sender, receiver) = mpsc::channel();
         let (event_sender, event_receiver) = mpsc::channel();
         thread::spawn(move || {
-            let Ok(playbin) = gstreamer::ElementFactory::make("playbin").build() else {
-                eprintln!("failed to create GStreamer playbin");
+            let Ok(primary) = build_player_slot() else {
+                eprintln!("failed to create primary GStreamer playbin");
+                return;
+            };
+            let Ok(secondary) = build_player_slot() else {
+                eprintln!("failed to create secondary GStreamer playbin");
                 return;
             };
 
-            let spectrum = gstreamer::ElementFactory::make("spectrum").build().ok();
-            if let Some(spectrum) = &spectrum {
-                spectrum.set_property("bands", RAW_SPECTRUM_BANDS as u32);
-                spectrum.set_property("interval", gstreamer::ClockTime::from_mseconds(120));
-                spectrum.set_property("threshold", -80_i32);
-                spectrum.set_property("post-messages", true);
-                spectrum.set_property("message-magnitude", true);
-                spectrum.set_property("message-phase", false);
-                spectrum.set_property("multi-channel", false);
-                playbin.set_property("audio-filter", spectrum);
-            }
-
-            let bus = playbin.bus();
+            let mut worker = PlayerWorker::new(primary, secondary);
             let mut latest_levels = vec![0.0; VISUALIZER_BANDS];
 
             loop {
@@ -155,55 +220,34 @@ impl GstPlayer {
                 };
 
                 if let Some(command) = command {
-                    handle_player_command(&playbin, command, &event_sender);
+                    handle_player_command(&mut worker, command, &event_sender);
                     while let Ok(command) = receiver.try_recv() {
-                        handle_player_command(&playbin, command, &event_sender);
+                        handle_player_command(&mut worker, command, &event_sender);
                     }
                 }
 
-                if let Some(bus) = &bus {
-                    while let Some(message) = bus.pop() {
-                        match message.view() {
-                            gstreamer::MessageView::Eos(..) => {
-                                let _ = event_sender.send(PlaybackEvent::Ended);
-                            }
-                            gstreamer::MessageView::Error(error) => {
-                                let _ = event_sender
-                                    .send(PlaybackEvent::Error(format!("{}", error.error())));
-                            }
-                            gstreamer::MessageView::Element(element) => {
-                                if let Some(structure) = element.structure() {
-                                    if structure.name().as_str() == "spectrum" {
-                                        if let Some(raw_levels) = extract_spectrum_levels(
-                                            structure,
-                                            VISUALIZER_BANDS,
-                                            DEFAULT_NYQUIST_HZ,
-                                        ) {
-                                            latest_levels = smooth_visualizer_levels(
-                                                &latest_levels,
-                                                &raw_levels,
-                                            );
-                                            if latest_levels.is_empty() {
-                                                latest_levels = vec![0.0; VISUALIZER_BANDS];
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                process_worker_messages(&mut worker, &event_sender, &mut latest_levels);
+                update_crossfade_state(&mut worker, &event_sender);
 
-                let position = playbin
+                let Some(active_playbin) = worker.active_playbin() else {
+                    let _ = event_sender.send(PlaybackEvent::Snapshot(PlaybackSnapshot {
+                        position: Duration::ZERO,
+                        duration: None,
+                        is_playing: false,
+                        levels: latest_levels.clone(),
+                    }));
+                    continue;
+                };
+
+                let position = active_playbin
                     .query_position::<gstreamer::ClockTime>()
                     .map(clock_time_to_duration)
                     .unwrap_or(Duration::ZERO);
-                let duration = playbin
+                let duration = active_playbin
                     .query_duration::<gstreamer::ClockTime>()
                     .map(clock_time_to_duration)
                     .filter(|duration: &Duration| !duration.is_zero());
-                let (_, current_state, _) = playbin.state(None);
+                let (_, current_state, _) = active_playbin.state(None);
                 let _ = event_sender.send(PlaybackEvent::Snapshot(PlaybackSnapshot {
                     position,
                     duration,
@@ -212,7 +256,9 @@ impl GstPlayer {
                 }));
             }
 
-            let _ = playbin.set_state(gstreamer::State::Null);
+            for slot in [&worker.primary, &worker.secondary] {
+                let _ = slot.playbin.set_state(gstreamer::State::Null);
+            }
         });
 
         Ok((Self { sender }, event_receiver))
@@ -237,14 +283,245 @@ impl GstPlayer {
         self.sender.send(PlayerCommand::Seek(position))?;
         Ok(())
     }
+
+    fn stop(&self) -> anyhow::Result<()> {
+        self.sender.send(PlayerCommand::Stop)?;
+        Ok(())
+    }
+
+    fn set_upcoming(
+        &self,
+        uri: Option<String>,
+        crossfade_duration: Duration,
+    ) -> anyhow::Result<()> {
+        self.sender.send(PlayerCommand::SetUpcoming {
+            uri,
+            crossfade_duration,
+        })?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotId {
+    Primary,
+    Secondary,
+}
+
+struct PlayerSlot {
+    playbin: gstreamer::Element,
+    bus: Option<gstreamer::Bus>,
+}
+
+struct CrossfadeState {
+    fading_out: SlotId,
+    fading_in: SlotId,
+    started_at: Instant,
+    duration: Duration,
+}
+
+struct PlayerWorker {
+    primary: PlayerSlot,
+    secondary: PlayerSlot,
+    active_slot: Option<SlotId>,
+    upcoming_uri: Option<String>,
+    crossfade_duration: Duration,
+    crossfade: Option<CrossfadeState>,
+}
+
+impl PlayerWorker {
+    fn new(primary: PlayerSlot, secondary: PlayerSlot) -> Self {
+        Self {
+            primary,
+            secondary,
+            active_slot: None,
+            upcoming_uri: None,
+            crossfade_duration: Duration::ZERO,
+            crossfade: None,
+        }
+    }
+
+    fn slot(&self, slot: SlotId) -> &PlayerSlot {
+        match slot {
+            SlotId::Primary => &self.primary,
+            SlotId::Secondary => &self.secondary,
+        }
+    }
+
+    fn inactive_slot_id(&self) -> SlotId {
+        match self.active_slot {
+            Some(SlotId::Primary) => SlotId::Secondary,
+            _ => SlotId::Primary,
+        }
+    }
+
+    fn active_playbin(&self) -> Option<&gstreamer::Element> {
+        self.active_slot.map(|slot| &self.slot(slot).playbin)
+    }
+}
+
+fn build_player_slot() -> anyhow::Result<PlayerSlot> {
+    let playbin = gstreamer::ElementFactory::make("playbin")
+        .build()
+        .map_err(|error| anyhow::anyhow!("failed to build playbin: {error}"))?;
+
+    let spectrum = gstreamer::ElementFactory::make("spectrum").build().ok();
+    if let Some(spectrum) = &spectrum {
+        spectrum.set_property("bands", RAW_SPECTRUM_BANDS as u32);
+        spectrum.set_property(
+            "interval",
+            gstreamer::ClockTime::from_mseconds(VISUALIZER_INTERVAL_MS),
+        );
+        spectrum.set_property("threshold", -80_i32);
+        spectrum.set_property("post-messages", true);
+        spectrum.set_property("message-magnitude", true);
+        spectrum.set_property("message-phase", false);
+        spectrum.set_property("multi-channel", false);
+        playbin.set_property("audio-filter", spectrum);
+    }
+
+    Ok(PlayerSlot {
+        bus: playbin.bus(),
+        playbin,
+    })
+}
+
+fn process_worker_messages(
+    worker: &mut PlayerWorker,
+    event_sender: &mpsc::Sender<PlaybackEvent>,
+    latest_levels: &mut Vec<f32>,
+) {
+    for slot_id in [SlotId::Primary, SlotId::Secondary] {
+        let Some(bus) = worker.slot(slot_id).bus.as_ref() else {
+            continue;
+        };
+        while let Some(message) = bus.pop() {
+            match message.view() {
+                gstreamer::MessageView::Eos(..) => {
+                    if worker.active_slot == Some(slot_id) && worker.crossfade.is_none() {
+                        let _ = event_sender.send(PlaybackEvent::Ended);
+                    }
+                }
+                gstreamer::MessageView::Error(error) => {
+                    let _ = event_sender.send(PlaybackEvent::Error(format!("{}", error.error())));
+                }
+                gstreamer::MessageView::Element(element) => {
+                    if worker.active_slot != Some(slot_id) {
+                        continue;
+                    }
+                    if let Some(structure) = element.structure() {
+                        if structure.name().as_str() == "spectrum" {
+                            if let Some(raw_levels) = extract_spectrum_levels(
+                                structure,
+                                VISUALIZER_BANDS,
+                                DEFAULT_NYQUIST_HZ,
+                            ) {
+                                *latest_levels =
+                                    smooth_visualizer_levels(latest_levels, &raw_levels);
+                                if latest_levels.is_empty() {
+                                    *latest_levels = vec![0.0; VISUALIZER_BANDS];
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn update_crossfade_state(worker: &mut PlayerWorker, event_sender: &mpsc::Sender<PlaybackEvent>) {
+    if let Some(crossfade) = &worker.crossfade {
+        let progress = (crossfade.started_at.elapsed().as_secs_f64()
+            / crossfade.duration.as_secs_f64().max(0.001))
+        .clamp(0.0, 1.0);
+        worker
+            .slot(crossfade.fading_out)
+            .playbin
+            .set_property("volume", 1.0_f64 - progress);
+        worker
+            .slot(crossfade.fading_in)
+            .playbin
+            .set_property("volume", progress);
+        if progress >= 1.0 {
+            reset_playbin(&worker.slot(crossfade.fading_out).playbin);
+            worker
+                .slot(crossfade.fading_in)
+                .playbin
+                .set_property("volume", 1.0_f64);
+            worker.crossfade = None;
+        }
+        return;
+    }
+
+    let Some(active_slot) = worker.active_slot else {
+        return;
+    };
+    let Some(upcoming_uri) = worker.upcoming_uri.clone() else {
+        return;
+    };
+    if worker.crossfade_duration.is_zero() {
+        return;
+    }
+
+    let active_playbin = &worker.slot(active_slot).playbin;
+    let Some(duration) = active_playbin
+        .query_duration::<gstreamer::ClockTime>()
+        .map(clock_time_to_duration)
+        .filter(|duration: &Duration| !duration.is_zero())
+    else {
+        return;
+    };
+    let position = active_playbin
+        .query_position::<gstreamer::ClockTime>()
+        .map(clock_time_to_duration)
+        .unwrap_or(Duration::ZERO);
+    let remaining = duration.saturating_sub(position);
+    if position.is_zero() || remaining > worker.crossfade_duration {
+        return;
+    }
+
+    let next_slot = worker.inactive_slot_id();
+    let next_playbin = &worker.slot(next_slot).playbin;
+    reset_playbin(next_playbin);
+    next_playbin.set_property("uri", &upcoming_uri);
+    next_playbin.set_property("volume", 0.0_f64);
+    if let Err(error) = next_playbin.set_state(gstreamer::State::Playing) {
+        let _ = event_sender.send(PlaybackEvent::Error(format!(
+            "failed to start crossfade: {error}"
+        )));
+        reset_playbin(next_playbin);
+        worker.upcoming_uri = None;
+        return;
+    }
+
+    worker.crossfade = Some(CrossfadeState {
+        fading_out: active_slot,
+        fading_in: next_slot,
+        started_at: Instant::now(),
+        duration: worker.crossfade_duration,
+    });
+    worker.active_slot = Some(next_slot);
+    worker.upcoming_uri = None;
+    let _ = event_sender.send(PlaybackEvent::CrossfadeStarted);
+}
+
+fn reset_playbin(playbin: &gstreamer::Element) {
+    let _ = playbin.set_state(gstreamer::State::Null);
+    playbin.set_property("volume", 1.0_f64);
 }
 
 struct PlaybackUiState {
+    canonical_queue: Rc<Vec<Track>>,
     queue: Rc<Vec<Track>>,
     current_index: Option<usize>,
     current_track_id: Option<String>,
     is_playing: bool,
     play_pause_button: Option<gtk::Button>,
+    shuffle_button: Option<gtk::ToggleButton>,
+    repeat_button: Option<gtk::Button>,
+    crossfade_button: Option<gtk::ToggleButton>,
     track_store: Option<gio::ListStore>,
     position: Duration,
     duration: Option<Duration>,
@@ -252,16 +529,24 @@ struct PlaybackUiState {
     duration_label: Option<gtk::Label>,
     seek_scale: Option<gtk::Scale>,
     is_seeking: bool,
+    playback_mode: PlaybackMode,
+    repeat_mode: RepeatMode,
+    saved_crossfade_seconds: u8,
+    crossfade_enabled: bool,
 }
 
 impl Default for PlaybackUiState {
     fn default() -> Self {
         Self {
+            canonical_queue: Rc::new(Vec::new()),
             queue: Rc::new(Vec::new()),
             current_index: None,
             current_track_id: None,
             is_playing: false,
             play_pause_button: None,
+            shuffle_button: None,
+            repeat_button: None,
+            crossfade_button: None,
             track_store: None,
             position: Duration::ZERO,
             duration: None,
@@ -269,6 +554,10 @@ impl Default for PlaybackUiState {
             duration_label: None,
             seek_scale: None,
             is_seeking: false,
+            playback_mode: PlaybackMode::Sequential,
+            repeat_mode: RepeatMode::Off,
+            saved_crossfade_seconds: default_crossfade_seconds(),
+            crossfade_enabled: false,
         }
     }
 }
@@ -333,9 +622,48 @@ struct SettingsWidgets {
     source_rows: Rc<RefCell<Vec<gtk::Widget>>>,
     add_button: gtk::Button,
     rescan_button: gtk::Button,
+    scan_box: gtk::Box,
     scan_progress: gtk::ProgressBar,
     scan_status: gtk::Label,
     appearance_row: adw::ComboRow,
+    crossfade_spin: gtk::SpinButton,
+}
+
+#[derive(Clone)]
+struct DesktopCommandContext {
+    app: adw::Application,
+    window: adw::ApplicationWindow,
+    player: Rc<GstPlayer>,
+    playback_state: Rc<RefCell<PlaybackUiState>>,
+    now_playing: NowPlayingWidgets,
+    status: gtk::Label,
+}
+
+#[derive(Clone)]
+struct DesktopIntegration {
+    connection: Rc<RefCell<Option<gio::DBusConnection>>>,
+    signal_subscriptions: Rc<RefCell<Vec<gio::SignalSubscription>>>,
+    command: DesktopCommandContext,
+    last_snapshot: Rc<RefCell<Option<MprisSnapshot>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MprisSnapshot {
+    playback_status: &'static str,
+    loop_status: &'static str,
+    shuffle: bool,
+    track_id: Option<String>,
+    title: String,
+    artist: String,
+    album: String,
+    genre: String,
+    duration_micros: Option<i64>,
+    art_url: Option<String>,
+    can_go_next: bool,
+    can_go_previous: bool,
+    can_play: bool,
+    can_pause: bool,
+    can_seek: bool,
 }
 
 #[derive(Clone)]
@@ -482,6 +810,10 @@ fn install_app_css() {
             background: var(--window-bg-color);
         }
 
+        .gmusic-page {
+            background: transparent;
+        }
+
         .gmusic-now-playing {
             border-radius: 20px;
             border: 1px solid color-mix(in srgb, var(--accent-color) 24%, transparent);
@@ -501,8 +833,10 @@ fn install_app_css() {
         }
 
         .gmusic-bottom-bar {
-            border-top: 1px solid var(--border-color);
-            background: var(--window-bg-color);
+            border: 1px solid color-mix(in srgb, var(--border-color) 72%, transparent);
+            background: color-mix(in srgb, var(--window-bg-color) 82%, var(--card-bg-color));
+            border-radius: 24px;
+            padding: 10px 16px;
         }
 
         .gmusic-toolbar {
@@ -522,6 +856,44 @@ fn install_app_css() {
             background: var(--card-bg-color);
             border: 1px solid color-mix(in srgb, var(--border-color) 72%, transparent);
             border-radius: 18px;
+        }
+
+        .gmusic-boxed-list,
+        .gmusic-settings-page preferencesgroup {
+            background: var(--card-bg-color);
+            border-radius: 18px;
+            padding: 14px 16px;
+        }
+
+        .gmusic-settings-page row,
+        .gmusic-settings-page preferencesrow,
+        .gmusic-settings-page actionrow,
+        .gmusic-settings-page comborow {
+            min-height: 56px;
+        }
+
+        .gmusic-settings-shell {
+            background: transparent;
+        }
+
+        .gmusic-settings-intro {
+            margin-bottom: 6px;
+        }
+
+        .gmusic-settings-subtitle {
+            color: var(--dim-label-color);
+        }
+
+        .gmusic-inline-status {
+            border-radius: 14px;
+            padding: 12px 14px;
+            margin: 4px 0 8px 0;
+        }
+
+        .gmusic-source-badge {
+            border-radius: 999px;
+            padding: 4px 10px;
+            font-weight: 600;
         }
 
         .gmusic-track-list columnview header {
@@ -552,18 +924,56 @@ fn install_app_css() {
             color: var(--accent-color);
         }
 
+        .gmusic-mode-button,
         .gmusic-transport {
-            min-width: 42px;
-            min-height: 36px;
+            min-width: 40px;
+            min-height: 40px;
+            padding: 0;
+            border-radius: 999px;
+        }
+
+        .gmusic-transport-primary {
+            min-width: 58px;
+            min-height: 58px;
         }
 
         .gmusic-transport-secondary {
-            min-width: 34px;
-            min-height: 32px;
+            min-width: 42px;
+            min-height: 42px;
+        }
+
+        .gmusic-mode-button {
+            min-width: 38px;
+            min-height: 38px;
+        }
+
+        .gmusic-crossfade-toggle {
+            min-height: 38px;
+            padding: 0 14px;
+            border-radius: 999px;
+            font-weight: 600;
         }
 
         .gmusic-seek-scale {
             min-width: 280px;
+            margin: 0 8px;
+        }
+
+        .gmusic-seek-scale trough {
+            min-height: 4px;
+            border-radius: 999px;
+        }
+
+        .gmusic-seek-scale highlight {
+            min-height: 4px;
+            border-radius: 999px;
+            background: color-mix(in srgb, var(--accent-bg-color) 88%, white 8%);
+        }
+
+        .gmusic-seek-scale slider {
+            min-width: 18px;
+            min-height: 18px;
+            border-radius: 999px;
         }
 
         .gmusic-karaoke-line {
@@ -582,6 +992,10 @@ fn install_app_css() {
             background:
                 linear-gradient(180deg, rgba(255, 255, 255, 0.82), rgba(247, 243, 236, 0.92)),
                 var(--window-bg-color);
+        }
+
+        .gmusic-theme-light .gmusic-page {
+            background: transparent;
         }
 
         .gmusic-theme-light .gmusic-now-playing {
@@ -604,6 +1018,31 @@ fn install_app_css() {
             box-shadow: 0 12px 28px rgba(110, 89, 64, 0.05);
         }
 
+        .gmusic-theme-light .gmusic-boxed-list,
+        .gmusic-theme-light .gmusic-settings-page preferencesgroup {
+            background: rgba(255, 251, 246, 0.94);
+            border: 1px solid rgba(181, 165, 146, 0.26);
+            box-shadow: 0 12px 28px rgba(110, 89, 64, 0.05);
+        }
+
+        .gmusic-theme-light .gmusic-settings-shell {
+            background: transparent;
+        }
+
+        .gmusic-theme-light .gmusic-settings-subtitle {
+            color: rgba(97, 84, 69, 0.82);
+        }
+
+        .gmusic-theme-light .gmusic-inline-status {
+            background: rgba(244, 237, 228, 0.72);
+            border: 1px solid rgba(181, 165, 146, 0.24);
+        }
+
+        .gmusic-theme-light .gmusic-source-badge {
+            background: rgba(222, 210, 196, 0.34);
+            color: rgba(97, 84, 69, 0.9);
+        }
+
         .gmusic-theme-light .gmusic-track-list columnview header {
             background: rgba(244, 237, 228, 0.9);
             color: rgba(97, 84, 69, 0.88);
@@ -618,8 +1057,32 @@ fn install_app_css() {
         }
 
         .gmusic-theme-light .gmusic-bottom-bar {
-            border-top: 1px solid rgba(174, 156, 136, 0.24);
-            background: rgba(251, 247, 241, 0.94);
+            border: 1px solid rgba(174, 156, 136, 0.24);
+            background: linear-gradient(180deg, rgba(252, 249, 244, 0.98), rgba(247, 241, 233, 0.98));
+            box-shadow: 0 12px 30px rgba(110, 89, 64, 0.08);
+        }
+
+        .gmusic-theme-light .gmusic-bottom-bar .gmusic-transport-primary {
+            background: var(--accent-bg-color);
+            color: var(--accent-fg-color);
+            border: 1px solid color-mix(in srgb, var(--accent-color) 26%, transparent);
+            box-shadow: 0 8px 18px color-mix(in srgb, var(--accent-bg-color) 22%, transparent);
+        }
+
+        .gmusic-theme-light .gmusic-bottom-bar .gmusic-transport-secondary,
+        .gmusic-theme-light .gmusic-bottom-bar .gmusic-mode-button,
+        .gmusic-theme-light .gmusic-bottom-bar .gmusic-crossfade-toggle {
+            background: transparent;
+            border: 1px solid transparent;
+            color: rgba(72, 60, 48, 0.92);
+        }
+
+        .gmusic-theme-light .gmusic-bottom-bar .gmusic-mode-button.active,
+        .gmusic-theme-light .gmusic-bottom-bar .gmusic-mode-button:checked,
+        .gmusic-theme-light .gmusic-bottom-bar .gmusic-crossfade-toggle:checked {
+            background: color-mix(in srgb, var(--accent-bg-color) 14%, rgba(255, 255, 255, 0.96));
+            color: var(--accent-color);
+            border: 1px solid color-mix(in srgb, var(--accent-color) 22%, rgba(178, 161, 143, 0.3));
         }
 
         .gmusic-theme-dark {
@@ -632,6 +1095,10 @@ fn install_app_css() {
                 radial-gradient(circle at top, rgba(43, 52, 67, 0.34), transparent 48%),
                 linear-gradient(180deg, rgba(21, 23, 27, 0.96), rgba(17, 19, 22, 0.98)),
                 var(--window-bg-color);
+        }
+
+        .gmusic-theme-dark .gmusic-page {
+            background: transparent;
         }
 
         .gmusic-theme-dark .gmusic-now-playing {
@@ -672,6 +1139,32 @@ fn install_app_css() {
             background: rgba(25, 28, 33, 0.96);
             border: 1px solid rgba(92, 104, 121, 0.38);
             box-shadow: 0 18px 42px rgba(0, 0, 0, 0.32);
+        }
+
+        .gmusic-theme-dark .gmusic-boxed-list,
+        .gmusic-theme-dark .gmusic-settings-page preferencesgroup {
+            background: rgba(25, 28, 33, 0.96);
+            border: 1px solid rgba(92, 104, 121, 0.38);
+            box-shadow: 0 18px 42px rgba(0, 0, 0, 0.32);
+            color: #eef2f7;
+        }
+
+        .gmusic-theme-dark .gmusic-settings-shell {
+            background: transparent;
+        }
+
+        .gmusic-theme-dark .gmusic-settings-subtitle {
+            color: rgba(188, 198, 212, 0.82);
+        }
+
+        .gmusic-theme-dark .gmusic-inline-status {
+            background: rgba(34, 38, 45, 0.88);
+            border: 1px solid rgba(92, 104, 121, 0.32);
+        }
+
+        .gmusic-theme-dark .gmusic-source-badge {
+            background: rgba(70, 88, 118, 0.22);
+            color: rgba(219, 226, 236, 0.92);
         }
 
         .gmusic-theme-dark .gmusic-track-list scrolledwindow,
@@ -766,8 +1259,9 @@ fn install_app_css() {
         }
 
         .gmusic-theme-dark .gmusic-bottom-bar {
-            border-top: 1px solid rgba(97, 111, 133, 0.36);
-            background: rgba(16, 18, 22, 0.98);
+            border: 1px solid rgba(97, 111, 133, 0.36);
+            background: linear-gradient(180deg, rgba(18, 21, 26, 0.98), rgba(14, 17, 22, 0.98));
+            box-shadow: 0 16px 34px rgba(0, 0, 0, 0.3);
         }
 
         .gmusic-theme-dark .gmusic-toolbar,
@@ -785,13 +1279,29 @@ fn install_app_css() {
 
         .gmusic-theme-dark .gmusic-bottom-bar button {
             color: rgba(232, 238, 246, 0.96);
-            background: rgba(39, 45, 54, 0.88);
-            border: 1px solid rgba(94, 106, 123, 0.32);
         }
 
-        .gmusic-theme-dark .gmusic-bottom-bar button.suggested-action {
-            background: color-mix(in srgb, var(--accent-bg-color) 82%, rgba(41, 49, 62, 0.96));
+        .gmusic-theme-dark .gmusic-bottom-bar .gmusic-transport-primary {
+            background: var(--accent-bg-color);
             color: #ffffff;
+            border: 1px solid color-mix(in srgb, var(--accent-color) 34%, transparent);
+            box-shadow: 0 10px 22px color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
+        }
+
+        .gmusic-theme-dark .gmusic-bottom-bar .gmusic-transport-secondary,
+        .gmusic-theme-dark .gmusic-bottom-bar .gmusic-mode-button,
+        .gmusic-theme-dark .gmusic-bottom-bar .gmusic-crossfade-toggle {
+            background: transparent;
+            border: 1px solid transparent;
+            color: rgba(232, 238, 246, 0.96);
+        }
+
+        .gmusic-theme-dark .gmusic-bottom-bar .gmusic-mode-button.active,
+        .gmusic-theme-dark .gmusic-bottom-bar .gmusic-mode-button:checked,
+        .gmusic-theme-dark .gmusic-bottom-bar .gmusic-crossfade-toggle:checked {
+            background: color-mix(in srgb, var(--accent-bg-color) 24%, rgba(30, 35, 44, 0.96));
+            color: #ffffff;
+            border: 1px solid color-mix(in srgb, var(--accent-color) 26%, rgba(92, 104, 121, 0.34));
         }
 
         .gmusic-theme-dark .gmusic-bottom-bar scale {
@@ -801,7 +1311,7 @@ fn install_app_css() {
 
         .gmusic-theme-dark .gmusic-bottom-bar scale trough {
             background: rgba(61, 71, 86, 0.78);
-            min-height: 6px;
+            min-height: 4px;
             border-radius: 999px;
         }
 
@@ -822,6 +1332,18 @@ fn install_app_css() {
 
         .gmusic-theme-dark .gmusic-bottom-bar label {
             color: rgba(219, 226, 236, 0.92);
+        }
+
+        .gmusic-theme-dark .gmusic-settings-page row label,
+        .gmusic-theme-dark .gmusic-settings-page preferencesgroup label,
+        .gmusic-theme-dark .gmusic-settings-page comborow label,
+        .gmusic-theme-dark .gmusic-settings-page actionrow label {
+            color: rgba(231, 237, 245, 0.94);
+        }
+
+        .gmusic-theme-dark .gmusic-settings-page .dim-label,
+        .gmusic-theme-dark .gmusic-settings-page subtitle {
+            color: rgba(188, 198, 212, 0.82);
         }
         ",
     );
@@ -1170,6 +1692,74 @@ fn build_track_actions_popover(row: TrackRowData, context: TrackActionContext) -
     popover
 }
 
+fn build_now_playing_playlist_popover(
+    repository: Rc<RefCell<CatalogRepository>>,
+    playback_state: Rc<RefCell<PlaybackUiState>>,
+    status: gtk::Label,
+) -> gtk::Popover {
+    let popover = gtk::Popover::new();
+    let container = gtk::Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+
+    let Some(track) = current_track_from_state(&playback_state.borrow()) else {
+        container.append(
+            &gtk::Label::builder()
+                .label("Nothing is playing.")
+                .xalign(0.0)
+                .css_classes(["dim-label"])
+                .build(),
+        );
+        popover.set_child(Some(&container));
+        return popover;
+    };
+
+    let playlists = repository.borrow().list_playlists().unwrap_or_default();
+    if playlists.is_empty() {
+        container.append(
+            &gtk::Label::builder()
+                .label("Create a playlist to save this track.")
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(["dim-label"])
+                .build(),
+        );
+    } else {
+        for playlist in playlists {
+            let button = gtk::Button::builder()
+                .label(&format!("Add to {}", playlist.name))
+                .halign(Align::Fill)
+                .css_classes(["flat"])
+                .build();
+            let repository = Rc::clone(&repository);
+            let status = status.clone();
+            let playlist_id = playlist.id.clone();
+            let playlist_name = playlist.name.clone();
+            let track_id = track.id.clone();
+            button.connect_clicked(move |_| {
+                match repository
+                    .borrow()
+                    .add_track_to_playlist(&playlist_id, &track_id)
+                {
+                    Ok(()) => {
+                        status.set_label(&format!("Added track to playlist \"{playlist_name}\"."))
+                    }
+                    Err(error) => status.set_label(&format!("Could not update playlist: {error}")),
+                }
+            });
+            container.append(&button);
+        }
+    }
+
+    popover.set_child(Some(&container));
+    popover
+}
+
 fn build_content(
     window: &adw::ApplicationWindow,
     repository: Rc<RefCell<CatalogRepository>>,
@@ -1194,7 +1784,11 @@ fn build_content(
     let render_generation = Rc::new(Cell::new(0_u64));
     let search_text = Rc::new(RefCell::new(String::new()));
     let track_collection = Rc::new(RefCell::new(TrackCollection::Catalog(BrowseFilter::All)));
-    let playback_state = Rc::new(RefCell::new(PlaybackUiState::default()));
+    let initial_crossfade = clamp_crossfade_seconds(ui_preferences.borrow().crossfade_seconds);
+    let playback_state = Rc::new(RefCell::new(PlaybackUiState {
+        saved_crossfade_seconds: initial_crossfade,
+        ..PlaybackUiState::default()
+    }));
     let (enrichment, enrichment_receiver) = spawn_playback_enrichment_worker();
     let refresh_views: UiCallback = Rc::new(RefCell::new(None));
     let reload_tracks: UiCallback = Rc::new(RefCell::new(None));
@@ -1344,11 +1938,20 @@ fn build_content(
     }
     toolbar.set_content(Some(&toast_overlay));
     toolbar.add_bottom_bar(&mini_player_bar(
+        Rc::clone(&repository),
         Rc::clone(&player),
         Rc::clone(&playback_state),
         now_playing.clone(),
         status.clone(),
     ));
+
+    install_desktop_integration(
+        window,
+        Rc::clone(&player),
+        Rc::clone(&playback_state),
+        now_playing.clone(),
+        status.clone(),
+    );
 
     root.append(&toolbar);
 
@@ -1495,6 +2098,35 @@ fn build_content(
     }
 
     {
+        let repository = Rc::clone(&repository);
+        let crossfade_spin = navigation.settings.crossfade_spin.clone();
+        let player = Rc::clone(&player);
+        let playback_state = Rc::clone(&playback_state);
+        let ui_preferences = Rc::clone(&ui_preferences);
+        crossfade_spin.connect_value_changed(move |spin| {
+            let seconds = clamp_crossfade_seconds(spin.value().round() as u8);
+            spin.set_value(seconds as f64);
+            {
+                let mut state = playback_state.borrow_mut();
+                state.saved_crossfade_seconds = seconds;
+                update_playback_mode_widgets(&state);
+                sync_upcoming_crossfade(&player, &state);
+            }
+            ui_preferences.borrow_mut().crossfade_seconds = seconds;
+            if let Err(error) = save_ui_preferences(
+                repository
+                    .borrow()
+                    .paths()
+                    .data_dir
+                    .join(UI_PREFERENCES_FILE),
+                &ui_preferences.borrow(),
+            ) {
+                eprintln!("failed to save UI preferences: {error}");
+            }
+        });
+    }
+
+    {
         let window = window.clone();
         let repository = Rc::clone(&repository);
         let status = status.clone();
@@ -1608,8 +2240,11 @@ fn build_header(
         });
     }
 
-    let title = adw::ViewSwitcherTitle::builder().stack(&view_stack).build();
-    let header = adw::HeaderBar::builder().title_widget(&title).build();
+    let switcher = adw::ViewSwitcher::builder()
+        .stack(&view_stack)
+        .policy(adw::ViewSwitcherPolicy::Wide)
+        .build();
+    let header = adw::HeaderBar::builder().title_widget(&switcher).build();
     header.pack_start(&search_entry);
     HeaderControls {
         header,
@@ -1706,7 +2341,7 @@ fn build_library_page(
         .margin_end(20)
         .hexpand(true)
         .vexpand(true)
-        .css_classes(["gmusic-content"])
+        .css_classes(["gmusic-content", "gmusic-page"])
         .build();
     let reset_button = gtk::Button::builder()
         .label("All Tracks")
@@ -1733,7 +2368,7 @@ fn build_browse_page(description: &str, search_placeholder: Option<&str>) -> Bro
         .margin_end(20)
         .hexpand(true)
         .vexpand(true)
-        .css_classes(["gmusic-content"])
+        .css_classes(["gmusic-content", "gmusic-page"])
         .build();
     let search_entry = gtk::SearchEntry::builder()
         .placeholder_text(search_placeholder.unwrap_or(""))
@@ -1741,7 +2376,7 @@ fn build_browse_page(description: &str, search_placeholder: Option<&str>) -> Bro
         .build();
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
+        .css_classes(["boxed-list", "gmusic-boxed-list"])
         .vexpand(true)
         .build();
     let scroll = gtk::ScrolledWindow::builder()
@@ -1783,7 +2418,7 @@ fn build_playlists_page() -> PlaylistsPageWidgets {
         .margin_end(20)
         .hexpand(true)
         .vexpand(true)
-        .css_classes(["gmusic-content"])
+        .css_classes(["gmusic-content", "gmusic-page"])
         .build();
     let toolbar = gtk::Box::builder()
         .orientation(Orientation::Horizontal)
@@ -1803,7 +2438,7 @@ fn build_playlists_page() -> PlaylistsPageWidgets {
     toolbar.append(&new_button);
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
+        .css_classes(["boxed-list", "gmusic-boxed-list"])
         .vexpand(true)
         .build();
     let scroll = gtk::ScrolledWindow::builder()
@@ -1835,32 +2470,60 @@ fn build_playlists_page() -> PlaylistsPageWidgets {
 fn build_settings_page() -> SettingsWidgets {
     let root = gtk::Box::builder()
         .orientation(Orientation::Vertical)
-        .spacing(16)
+        .hexpand(true)
+        .vexpand(true)
+        .css_classes(["gmusic-content", "gmusic-page"])
+        .build();
+
+    let shell = gtk::Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(14)
         .margin_top(16)
         .margin_bottom(16)
         .margin_start(20)
         .margin_end(20)
         .hexpand(true)
         .vexpand(true)
-        .css_classes(["gmusic-content"])
+        .css_classes(["gmusic-settings-shell"])
         .build();
-    let controls = gtk::Box::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(8)
+    let clamp = adw::Clamp::builder()
+        .maximum_size(920)
+        .tightening_threshold(720)
+        .child(&shell)
         .build();
+
+    let intro = gtk::Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .css_classes(["gmusic-settings-intro"])
+        .build();
+    intro.append(
+        &gtk::Label::builder()
+            .label("Settings")
+            .xalign(0.0)
+            .css_classes(["title-2"])
+            .build(),
+    );
+    intro.append(
+        &gtk::Label::builder()
+            .label("Manage your library sources and appearance preferences.")
+            .xalign(0.0)
+            .css_classes(["gmusic-settings-subtitle"])
+            .build(),
+    );
+
     let add_button = gtk::Button::builder()
         .label("Add Folder")
         .tooltip_text("Add a local music folder or mounted SMB/NAS share")
+        .css_classes(["suggested-action"])
         .build();
     let rescan_button = gtk::Button::builder()
         .label("Rescan")
         .tooltip_text("Rescan all persisted folder sources")
         .build();
-    controls.append(&add_button);
-    controls.append(&rescan_button);
 
     let scan_status = gtk::Label::builder()
-        .label("Manage local folders and mounted network shares here.")
+        .label("")
         .xalign(0.0)
         .css_classes(["dim-label"])
         .build();
@@ -1869,17 +2532,40 @@ fn build_settings_page() -> SettingsWidgets {
         .text("Scanning library...")
         .visible(false)
         .build();
+    let scan_box = gtk::Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .visible(false)
+        .css_classes(["gmusic-inline-status"])
+        .build();
+    scan_box.append(&scan_status);
+    scan_box.append(&scan_progress);
+
     let page = adw::PreferencesPage::new();
+    page.add_css_class("gmusic-settings-page");
     let sources_group = adw::PreferencesGroup::builder()
-        .title("Sources")
-        .description("Music folders and mounted network shares in the persistent catalog.")
+        .title("Library Sources")
+        .description("Folders and mounted network shares included in the persistent catalog.")
         .build();
-    let system_group = adw::PreferencesGroup::builder().title("Playback").build();
-    let engine_row = adw::ActionRow::builder()
-        .title("Playback engine")
-        .subtitle("GStreamer")
+    let source_actions = adw::ActionRow::builder()
+        .title("Manage Sources")
+        .subtitle("Add a folder or rescan your existing sources.")
+        .use_markup(false)
         .build();
-    system_group.add(&engine_row);
+    let source_action_buttons = gtk::Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .valign(Align::Center)
+        .build();
+    source_action_buttons.append(&add_button);
+    source_action_buttons.append(&rescan_button);
+    source_actions.add_suffix(&source_action_buttons);
+    sources_group.add(&source_actions);
+    sources_group.add(&scan_box);
+
+    let system_group = adw::PreferencesGroup::builder()
+        .title("Playback and Appearance")
+        .build();
     let appearance_model = gtk::StringList::new(&["System", "Light", "Dark"]);
     let appearance_row = adw::ComboRow::builder()
         .title("Appearance")
@@ -1887,14 +2573,34 @@ fn build_settings_page() -> SettingsWidgets {
         .model(&appearance_model)
         .build();
     system_group.add(&appearance_row);
+    let crossfade_adjustment =
+        gtk::Adjustment::new(default_crossfade_seconds() as f64, 1.0, 12.0, 1.0, 1.0, 0.0);
+    let crossfade_spin = gtk::SpinButton::builder()
+        .adjustment(&crossfade_adjustment)
+        .digits(0)
+        .numeric(true)
+        .width_chars(2)
+        .valign(Align::Center)
+        .build();
+    let crossfade_row = adw::ActionRow::builder()
+        .title("Crossfade duration")
+        .subtitle("Seconds to use when the footer crossfade toggle is enabled.")
+        .use_markup(false)
+        .build();
+    crossfade_row.add_suffix(&crossfade_spin);
+    system_group.add(&crossfade_row);
+    let engine_row = adw::ActionRow::builder()
+        .title("Playback engine")
+        .subtitle("GStreamer")
+        .use_markup(false)
+        .build();
+    system_group.add(&engine_row);
     let source_rows = Rc::new(RefCell::new(Vec::new()));
     page.add(&sources_group);
     page.add(&system_group);
-
-    root.append(&controls);
-    root.append(&scan_status);
-    root.append(&scan_progress);
-    root.append(&page);
+    shell.append(&intro);
+    shell.append(&page);
+    root.append(&clamp);
 
     SettingsWidgets {
         root,
@@ -1902,9 +2608,11 @@ fn build_settings_page() -> SettingsWidgets {
         source_rows,
         add_button,
         rescan_button,
+        scan_box,
         scan_progress,
         scan_status,
         appearance_row,
+        crossfade_spin,
     }
 }
 
@@ -1994,7 +2702,7 @@ fn refresh_navigation_views(
         Rc::clone(&repository),
         navigation.clone(),
         status,
-        ui_preferences.borrow().theme_preference,
+        &ui_preferences.borrow(),
     );
 }
 
@@ -2067,6 +2775,7 @@ fn render_browse_page(
         let row = adw::ActionRow::builder()
             .title(&item.label)
             .subtitle(format!("{} tracks", item.count))
+            .use_markup(false)
             .activatable(true)
             .build();
         let suffix = gtk::Label::builder()
@@ -2134,6 +2843,7 @@ fn refresh_playlists_page(
         let row = adw::ActionRow::builder()
             .title(&playlist.name)
             .subtitle(format!("{} tracks", playlist.track_count))
+            .use_markup(false)
             .activatable(true)
             .build();
         let open_button = gtk::Button::builder()
@@ -2317,8 +3027,8 @@ fn refresh_playlists_page(
 fn refresh_settings_page(
     repository: Rc<RefCell<CatalogRepository>>,
     navigation: NavigationWidgets,
-    status: gtk::Label,
-    theme_preference: ThemePreference,
+    _status: gtk::Label,
+    preferences: &UiPreferences,
 ) {
     for row in navigation.settings.source_rows.borrow_mut().drain(..) {
         navigation.settings.sources_group.remove(&row);
@@ -2329,6 +3039,7 @@ fn refresh_settings_page(
         let row = adw::ActionRow::builder()
             .title("No sources configured")
             .subtitle("Add a local folder or mounted network share to build the library.")
+            .use_markup(false)
             .build();
         navigation.settings.sources_group.add(&row);
         navigation
@@ -2338,17 +3049,19 @@ fn refresh_settings_page(
             .push(row.clone().upcast::<gtk::Widget>());
     } else {
         for source in sources {
-            let subtitle = format!(
-                "{}\nLast scan: {}",
-                source.uri,
-                source
-                    .last_scan_at
-                    .map(|value| value.format("%Y-%m-%d %H:%M").to_string())
-                    .unwrap_or_else(|| "Never".to_string())
-            );
+            let last_scan = source
+                .last_scan_at
+                .map(|value| value.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "Never".to_string());
             let row = adw::ActionRow::builder()
                 .title(&source.name)
-                .subtitle(&subtitle)
+                .subtitle(&source.uri)
+                .use_markup(false)
+                .build();
+            let suffix = gtk::Box::builder()
+                .orientation(Orientation::Vertical)
+                .spacing(4)
+                .valign(Align::Center)
                 .build();
             let badge = gtk::Label::builder()
                 .label(match source.kind {
@@ -2356,9 +3069,17 @@ fn refresh_settings_page(
                     SourceKind::Smb => "SMB/NAS",
                     SourceKind::Dlna => "DLNA",
                 })
+                .halign(Align::End)
+                .css_classes(["caption", "gmusic-source-badge"])
+                .build();
+            let timestamp = gtk::Label::builder()
+                .label(format!("Last scan: {last_scan}"))
+                .halign(Align::End)
                 .css_classes(["caption", "dim-label"])
                 .build();
-            row.add_suffix(&badge);
+            suffix.append(&badge);
+            suffix.append(&timestamp);
+            row.add_suffix(&suffix);
             navigation.settings.sources_group.add(&row);
             navigation
                 .settings
@@ -2367,14 +3088,552 @@ fn refresh_settings_page(
                 .push(row.clone().upcast::<gtk::Widget>());
         }
     }
-    navigation
-        .settings
-        .scan_status
-        .set_label(status.text().as_str());
+    if navigation.settings.scan_progress.is_visible() {
+        navigation.settings.scan_box.set_visible(true);
+    } else {
+        navigation.settings.scan_box.set_visible(false);
+        navigation.settings.scan_status.set_label("");
+    }
     navigation
         .settings
         .appearance_row
-        .set_selected(theme_preference_to_index(theme_preference));
+        .set_selected(theme_preference_to_index(preferences.theme_preference));
+    navigation
+        .settings
+        .crossfade_spin
+        .set_value(clamp_crossfade_seconds(preferences.crossfade_seconds) as f64);
+}
+
+fn install_desktop_integration(
+    window: &adw::ApplicationWindow,
+    player: Rc<GstPlayer>,
+    playback_state: Rc<RefCell<PlaybackUiState>>,
+    now_playing: NowPlayingWidgets,
+    status: gtk::Label,
+) {
+    let Some(app) = window
+        .application()
+        .and_then(|app| app.downcast::<adw::Application>().ok())
+    else {
+        return;
+    };
+
+    let integration = DesktopIntegration {
+        connection: Rc::new(RefCell::new(None)),
+        signal_subscriptions: Rc::new(RefCell::new(Vec::new())),
+        command: DesktopCommandContext {
+            app,
+            window: window.clone(),
+            player,
+            playback_state,
+            now_playing,
+            status,
+        },
+        last_snapshot: Rc::new(RefCell::new(None)),
+    };
+    integration.install();
+}
+
+impl DesktopIntegration {
+    fn install(&self) {
+        let integration = self.clone();
+        let owner_id = gio::bus_own_name(
+            gio::BusType::Session,
+            MPRIS_BUS_NAME,
+            gio::BusNameOwnerFlags::NONE,
+            move |connection, _| {
+                integration.register_mpris(&connection);
+                integration.register_media_keys(&connection);
+            },
+            |_connection, _| {},
+            |_, _| {},
+        );
+        let _ = owner_id;
+
+        let integration = self.clone();
+        glib::timeout_add_local(DESKTOP_SYNC_INTERVAL, move || {
+            integration.sync_mpris();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn register_mpris(&self, connection: &gio::DBusConnection) {
+        *self.connection.borrow_mut() = Some(connection.clone());
+
+        let Ok(node_info) = gio::DBusNodeInfo::for_xml(MPRIS_XML) else {
+            return;
+        };
+
+        for interface_name in [MPRIS_ROOT_INTERFACE, MPRIS_PLAYER_INTERFACE] {
+            let Some(interface_info) = node_info.lookup_interface(interface_name) else {
+                continue;
+            };
+            let method_integration = self.clone();
+            let property_integration = self.clone();
+            let _ = connection
+                .register_object(MPRIS_OBJECT_PATH, &interface_info)
+                .method_call(
+                    move |_conn, _sender, _path, iface, method, params, invocation| {
+                        method_integration.handle_mpris_method(
+                            iface.unwrap_or(MPRIS_PLAYER_INTERFACE),
+                            method,
+                            params,
+                            invocation,
+                        );
+                    },
+                )
+                .property(move |_conn, _sender, _path, iface, property| {
+                    mpris_property_value(&property_integration.command, iface, property)
+                })
+                .build();
+        }
+    }
+
+    fn register_media_keys(&self, connection: &gio::DBusConnection) {
+        let proxy = match gio::DBusProxy::new_sync(
+            connection,
+            gio::DBusProxyFlags::NONE,
+            None::<&gio::DBusInterfaceInfo>,
+            Some(GNOME_MEDIA_KEYS_NAME),
+            GNOME_MEDIA_KEYS_PATH,
+            GNOME_MEDIA_KEYS_INTERFACE,
+            None::<&gio::Cancellable>,
+        ) {
+            Ok(proxy) => proxy,
+            Err(_) => return,
+        };
+
+        let _ = proxy.call_sync(
+            "GrabMediaPlayerKeys",
+            Some(&(APP_NAME, 0_u32).to_variant()),
+            gio::DBusCallFlags::NONE,
+            -1,
+            None::<&gio::Cancellable>,
+        );
+
+        let integration = self.clone();
+        let subscription = connection.subscribe_to_signal(
+            Some(GNOME_MEDIA_KEYS_NAME),
+            Some(GNOME_MEDIA_KEYS_INTERFACE),
+            Some("MediaPlayerKeyPressed"),
+            Some(GNOME_MEDIA_KEYS_PATH),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |signal| {
+                let application_name = signal.parameters.child_get::<String>(0);
+                if application_name != APP_NAME {
+                    return;
+                }
+                let key = signal.parameters.child_get::<String>(1);
+                integration.handle_media_key(&key);
+            },
+        );
+        self.signal_subscriptions.borrow_mut().push(subscription);
+        let _ = proxy;
+    }
+
+    fn handle_media_key(&self, key: &str) {
+        match key {
+            "Play" => self.command.play(),
+            "Pause" => self.command.pause(),
+            "PlayPause" => self.command.toggle_play_pause(),
+            "Next" => self.command.next(),
+            "Previous" => self.command.previous(),
+            "Stop" => self.command.stop(),
+            _ => {}
+        }
+    }
+
+    fn handle_mpris_method(
+        &self,
+        interface_name: &str,
+        method_name: &str,
+        parameters: glib::Variant,
+        invocation: gio::DBusMethodInvocation,
+    ) {
+        match (interface_name, method_name) {
+            (MPRIS_ROOT_INTERFACE, "Raise") => {
+                self.command.raise();
+                invocation.return_value(None);
+            }
+            (MPRIS_ROOT_INTERFACE, "Quit") => {
+                self.command.quit();
+                invocation.return_value(None);
+            }
+            (MPRIS_PLAYER_INTERFACE, "Next") => {
+                self.command.next();
+                invocation.return_value(None);
+            }
+            (MPRIS_PLAYER_INTERFACE, "Previous") => {
+                self.command.previous();
+                invocation.return_value(None);
+            }
+            (MPRIS_PLAYER_INTERFACE, "Pause") => {
+                self.command.pause();
+                invocation.return_value(None);
+            }
+            (MPRIS_PLAYER_INTERFACE, "PlayPause") => {
+                self.command.toggle_play_pause();
+                invocation.return_value(None);
+            }
+            (MPRIS_PLAYER_INTERFACE, "Play") => {
+                self.command.play();
+                invocation.return_value(None);
+            }
+            (MPRIS_PLAYER_INTERFACE, "Stop") => {
+                self.command.stop();
+                invocation.return_value(None);
+            }
+            (MPRIS_PLAYER_INTERFACE, "Seek") => {
+                let offset_micros = parameters.child_get::<i64>(0);
+                self.command.seek_relative_micros(offset_micros);
+                self.emit_seeked();
+                invocation.return_value(None);
+            }
+            (MPRIS_PLAYER_INTERFACE, "SetPosition") => {
+                let track_path = parameters.child_get::<String>(0);
+                let position_micros = parameters.child_get::<i64>(1);
+                if self
+                    .command
+                    .set_position_micros(&track_path, position_micros)
+                {
+                    self.emit_seeked();
+                }
+                invocation.return_value(None);
+            }
+            _ => invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                "Unsupported media method.",
+            ),
+        }
+    }
+
+    fn sync_mpris(&self) {
+        let snapshot = mpris_snapshot(&self.command);
+        let changed = {
+            let mut last = self.last_snapshot.borrow_mut();
+            if last.as_ref() == Some(&snapshot) {
+                return;
+            }
+            *last = Some(snapshot.clone());
+            snapshot
+        };
+
+        let Some(connection) = self.connection.borrow().clone() else {
+            return;
+        };
+
+        let dict = glib::VariantDict::new(None);
+        dict.insert_value("PlaybackStatus", &changed.playback_status.to_variant());
+        dict.insert_value("Metadata", &mpris_metadata_variant(&changed));
+        dict.insert_value("CanGoNext", &changed.can_go_next.to_variant());
+        dict.insert_value("CanGoPrevious", &changed.can_go_previous.to_variant());
+        dict.insert_value("CanPlay", &changed.can_play.to_variant());
+        dict.insert_value("CanPause", &changed.can_pause.to_variant());
+        dict.insert_value("CanSeek", &changed.can_seek.to_variant());
+        dict.insert_value("CanControl", &true.to_variant());
+        let _ = connection.emit_signal(
+            None::<&str>,
+            MPRIS_OBJECT_PATH,
+            DBUS_PROPERTIES_INTERFACE,
+            "PropertiesChanged",
+            Some(&(MPRIS_PLAYER_INTERFACE, dict.end(), Vec::<String>::new()).to_variant()),
+        );
+    }
+
+    fn emit_seeked(&self) {
+        let Some(connection) = self.connection.borrow().clone() else {
+            return;
+        };
+        let position = self.command.position_micros();
+        let _ = connection.emit_signal(
+            None::<&str>,
+            MPRIS_OBJECT_PATH,
+            MPRIS_PLAYER_INTERFACE,
+            "Seeked",
+            Some(&(position,).to_variant()),
+        );
+    }
+}
+
+impl DesktopCommandContext {
+    fn current_track(&self) -> Option<Track> {
+        let state = self.playback_state.borrow();
+        current_track_from_state(&state)
+    }
+
+    fn play(&self) {
+        let (is_playing, current_index, current_track_id, queue) = {
+            let state = self.playback_state.borrow();
+            (
+                state.is_playing,
+                state.current_index,
+                state.current_track_id.clone(),
+                Rc::clone(&state.queue),
+            )
+        };
+
+        if is_playing {
+            return;
+        }
+
+        if current_index.is_some() || current_track_id.is_some() {
+            if self.player.resume().is_ok() {
+                let mut state = self.playback_state.borrow_mut();
+                state.is_playing = true;
+                update_play_pause_button(&state);
+                refresh_track_store_current_state(&state);
+                self.status.set_label("");
+            }
+        } else if !queue.is_empty() {
+            play_track_at(
+                queue,
+                0,
+                Rc::clone(&self.player),
+                Rc::clone(&self.playback_state),
+                self.now_playing.clone(),
+                self.status.clone(),
+            );
+        }
+    }
+
+    fn pause(&self) {
+        if self.player.pause().is_ok() {
+            let mut state = self.playback_state.borrow_mut();
+            state.is_playing = false;
+            update_play_pause_button(&state);
+            refresh_track_store_current_state(&state);
+            self.status.set_label("");
+        }
+    }
+
+    fn toggle_play_pause(&self) {
+        toggle_play_pause(
+            Rc::clone(&self.player),
+            Rc::clone(&self.playback_state),
+            self.now_playing.clone(),
+            self.status.clone(),
+        );
+    }
+
+    fn next(&self) {
+        play_relative_track(
+            1,
+            Rc::clone(&self.player),
+            Rc::clone(&self.playback_state),
+            self.now_playing.clone(),
+            self.status.clone(),
+        );
+    }
+
+    fn previous(&self) {
+        play_relative_track(
+            -1,
+            Rc::clone(&self.player),
+            Rc::clone(&self.playback_state),
+            self.now_playing.clone(),
+            self.status.clone(),
+        );
+    }
+
+    fn stop(&self) {
+        if self.player.stop().is_ok() {
+            let mut state = self.playback_state.borrow_mut();
+            state.is_playing = false;
+            state.position = Duration::ZERO;
+            state.is_seeking = false;
+            update_seek_widgets(&mut state);
+            update_play_pause_button(&state);
+            update_playback_mode_widgets(&state);
+            refresh_track_store_current_state(&state);
+            sync_upcoming_crossfade(&self.player, &state);
+            update_karaoke_line(&self.now_playing, Duration::ZERO);
+            self.status.set_label("");
+        }
+    }
+
+    fn seek_relative_micros(&self, offset_micros: i64) {
+        let target = {
+            let state = self.playback_state.borrow();
+            let current = state.position.as_micros() as i64;
+            let max = state
+                .duration
+                .map(|d| d.as_micros() as i64)
+                .unwrap_or(i64::MAX);
+            (current.saturating_add(offset_micros)).clamp(0, max)
+        };
+        self.seek_to_micros(target);
+    }
+
+    fn set_position_micros(&self, track_path: &str, position_micros: i64) -> bool {
+        let Some(track) = self.current_track() else {
+            return false;
+        };
+        if mpris_track_path(&track.id) != track_path {
+            return false;
+        }
+        self.seek_to_micros(position_micros);
+        true
+    }
+
+    fn seek_to_micros(&self, position_micros: i64) {
+        let clamped = position_micros.max(0) as u64;
+        let target = Duration::from_micros(clamped);
+        if self.player.seek(target).is_ok() {
+            let mut state = self.playback_state.borrow_mut();
+            state.position = target;
+            state.is_seeking = false;
+            update_seek_widgets(&mut state);
+            update_karaoke_line(&self.now_playing, target);
+        }
+    }
+
+    fn raise(&self) {
+        self.window.present();
+    }
+
+    fn quit(&self) {
+        self.app.quit();
+    }
+
+    fn position_micros(&self) -> i64 {
+        self.playback_state.borrow().position.as_micros() as i64
+    }
+}
+
+fn current_track_from_state(state: &PlaybackUiState) -> Option<Track> {
+    state
+        .current_index
+        .and_then(|index| state.queue.get(index).cloned())
+        .or_else(|| {
+            state.current_track_id.as_deref().and_then(|track_id| {
+                state
+                    .queue
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .cloned()
+            })
+        })
+}
+
+fn mpris_snapshot(command: &DesktopCommandContext) -> MprisSnapshot {
+    let state = command.playback_state.borrow();
+    let track = current_track_from_state(&state);
+    let can_go_previous = can_go_previous(&state);
+    let can_go_next = can_go_next(&state);
+    let can_play = !state.queue.is_empty();
+    let can_pause = state.current_index.is_some();
+    let can_seek = state.current_index.is_some() && state.duration.is_some();
+    MprisSnapshot {
+        playback_status: if state.is_playing {
+            "Playing"
+        } else if state.current_index.is_some() {
+            "Paused"
+        } else {
+            "Stopped"
+        },
+        loop_status: match state.repeat_mode {
+            RepeatMode::Off => "None",
+            RepeatMode::Queue => "Playlist",
+            RepeatMode::Track => "Track",
+        },
+        shuffle: state.playback_mode == PlaybackMode::Shuffle,
+        track_id: track.as_ref().map(|track| track.id.clone()),
+        title: track
+            .as_ref()
+            .map(|track| track.title.clone())
+            .unwrap_or_default(),
+        artist: track
+            .as_ref()
+            .and_then(|track| track.artist.clone())
+            .unwrap_or_default(),
+        album: track
+            .as_ref()
+            .and_then(|track| track.album.clone())
+            .unwrap_or_default(),
+        genre: track
+            .as_ref()
+            .and_then(|track| track.genre.clone())
+            .unwrap_or_default(),
+        duration_micros: state.duration.map(|d| d.as_micros() as i64).or_else(|| {
+            track
+                .as_ref()
+                .and_then(|track| track.duration_secs.map(|secs| secs as i64 * 1_000_000))
+        }),
+        art_url: command.now_playing.current_cover_uri.borrow().clone(),
+        can_go_next,
+        can_go_previous,
+        can_play,
+        can_pause,
+        can_seek,
+    }
+}
+
+fn mpris_metadata_variant(snapshot: &MprisSnapshot) -> glib::Variant {
+    let dict = glib::VariantDict::new(None);
+    let track_path = snapshot
+        .track_id
+        .as_deref()
+        .map(mpris_track_path)
+        .unwrap_or_else(|| "/org/mpris/MediaPlayer2/TrackList/NoTrack".to_string());
+    dict.insert_value("mpris:trackid", &track_path.to_variant());
+    if !snapshot.title.is_empty() {
+        dict.insert_value("xesam:title", &snapshot.title.to_variant());
+    }
+    if !snapshot.artist.is_empty() {
+        dict.insert_value("xesam:artist", &vec![snapshot.artist.clone()].to_variant());
+    }
+    if !snapshot.album.is_empty() {
+        dict.insert_value("xesam:album", &snapshot.album.to_variant());
+    }
+    if !snapshot.genre.is_empty() {
+        dict.insert_value("xesam:genre", &vec![snapshot.genre.clone()].to_variant());
+    }
+    if let Some(length) = snapshot.duration_micros {
+        dict.insert_value("mpris:length", &length.to_variant());
+    }
+    if let Some(art_url) = &snapshot.art_url {
+        dict.insert_value("mpris:artUrl", &art_url.to_variant());
+    }
+    dict.end()
+}
+
+fn mpris_property_value(
+    command: &DesktopCommandContext,
+    interface_name: &str,
+    property_name: &str,
+) -> glib::Variant {
+    let snapshot = mpris_snapshot(command);
+    match (interface_name, property_name) {
+        (MPRIS_ROOT_INTERFACE, "CanQuit") => true.to_variant(),
+        (MPRIS_ROOT_INTERFACE, "CanRaise") => true.to_variant(),
+        (MPRIS_ROOT_INTERFACE, "HasTrackList") => false.to_variant(),
+        (MPRIS_ROOT_INTERFACE, "Identity") => APP_NAME.to_variant(),
+        (MPRIS_ROOT_INTERFACE, "DesktopEntry") => APP_ID.to_variant(),
+        (MPRIS_ROOT_INTERFACE, "SupportedUriSchemes") => Vec::<String>::new().to_variant(),
+        (MPRIS_ROOT_INTERFACE, "SupportedMimeTypes") => Vec::<String>::new().to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "PlaybackStatus") => snapshot.playback_status.to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "LoopStatus") => snapshot.loop_status.to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "Rate") => 1.0_f64.to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "Shuffle") => snapshot.shuffle.to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "Metadata") => mpris_metadata_variant(&snapshot),
+        (MPRIS_PLAYER_INTERFACE, "Position") => command.position_micros().to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "MinimumRate") => 1.0_f64.to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "MaximumRate") => 1.0_f64.to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "CanGoNext") => snapshot.can_go_next.to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "CanGoPrevious") => snapshot.can_go_previous.to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "CanPlay") => snapshot.can_play.to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "CanPause") => snapshot.can_pause.to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "CanSeek") => snapshot.can_seek.to_variant(),
+        (MPRIS_PLAYER_INTERFACE, "CanControl") => true.to_variant(),
+        _ => ().to_variant(),
+    }
+}
+
+fn mpris_track_path(track_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(track_id.as_bytes());
+    format!("/io/github/chryso/gmusic/track/{:x}", hasher.finalize())
 }
 
 fn select_catalog_filter(
@@ -2447,35 +3706,69 @@ fn prompt_for_playlist_name<F>(
 ) where
     F: Fn(String) + 'static,
 {
-    let dialog = gtk::Dialog::builder()
-        .transient_for(window)
-        .modal(true)
-        .title(title)
-        .build();
-    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-    dialog.add_button(accept_label, gtk::ResponseType::Accept);
-    dialog.set_default_response(gtk::ResponseType::Accept);
-    let content = dialog.content_area();
     let entry = gtk::Entry::builder()
         .placeholder_text("Playlist name")
         .text(initial_value.unwrap_or_default())
-        .margin_top(12)
-        .margin_bottom(12)
-        .margin_start(12)
-        .margin_end(12)
         .activates_default(true)
         .build();
+    let title_label = gtk::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .css_classes(["title-3"])
+        .build();
+    let content = gtk::Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(16)
+        .margin_top(18)
+        .margin_bottom(18)
+        .margin_start(18)
+        .margin_end(18)
+        .build();
+    content.append(&title_label);
     content.append(&entry);
-    dialog.connect_response(move |dialog, response| {
-        if response == gtk::ResponseType::Accept {
+
+    let cancel = gtk::Button::builder().label("Cancel").build();
+    let accept = gtk::Button::builder()
+        .label(accept_label)
+        .css_classes(["suggested-action"])
+        .build();
+    let actions = gtk::Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .halign(Align::End)
+        .build();
+    actions.append(&cancel);
+    actions.append(&accept);
+    content.append(&actions);
+
+    let dialog = adw::Dialog::builder()
+        .child(&content)
+        .content_width(360)
+        .can_close(true)
+        .focus_widget(&entry)
+        .default_widget(&accept)
+        .build();
+
+    {
+        let dialog = dialog.clone();
+        cancel.connect_clicked(move |_| {
+            dialog.close();
+        });
+    }
+
+    {
+        let dialog = dialog.clone();
+        let entry = entry.clone();
+        accept.connect_clicked(move |_| {
             let name = entry.text().trim().to_string();
             if !name.is_empty() {
                 on_submit(name);
+                dialog.close();
             }
-        }
-        dialog.close();
-    });
-    dialog.present();
+        });
+    }
+
+    dialog.present(Some(window));
 }
 
 fn confirm_playlist_delete<F>(window: &adw::ApplicationWindow, name: &str, on_confirm: F)
@@ -2501,6 +3794,7 @@ where
 struct NowPlayingWidgets {
     media_stack: gtk::Stack,
     cover: gtk::Image,
+    current_cover_uri: Rc<RefCell<Option<String>>>,
     visualizer: gtk::DrawingArea,
     visualizer_levels: Rc<RefCell<Vec<f32>>>,
     cover_toggle: gtk::ToggleButton,
@@ -2570,8 +3864,8 @@ impl NowPlayingWidgets {
                 let gap = 4.0;
                 let bar_width = ((width - gap * (bar_count - 1.0)).max(1.0)) / bar_count;
                 for (index, level) in levels.iter().enumerate() {
-                    let clamped = (*level as f32).clamp(0.04_f32, 1.0_f32) as f64;
-                    let bar_height = (height * clamped).max(8.0);
+                    let clamped = (*level as f32).clamp(0.0_f32, 1.0_f32) as f64;
+                    let bar_height = (height * clamped).max(if clamped > 0.0 { 4.0 } else { 0.0 });
                     let x = index as f64 * (bar_width + gap);
                     let y = height - bar_height;
                     cr.set_source_rgba(0.16, 0.47, 0.96, 0.16 + clamped * 0.72);
@@ -2625,15 +3919,24 @@ impl NowPlayingWidgets {
         Self {
             media_stack,
             cover,
+            current_cover_uri: Rc::new(RefCell::new(None)),
             visualizer,
             visualizer_levels,
             cover_toggle,
             visualizer_toggle,
-            title: gtk::Label::builder()
-                .label("Nothing playing")
-                .xalign(0.0)
-                .css_classes(["title-1"])
-                .build(),
+            title: {
+                let label = gtk::Label::builder()
+                    .label("Nothing playing")
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .css_classes(["title-1"])
+                    .build();
+                label.set_single_line_mode(true);
+                label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                label.set_width_chars(1);
+                label.set_max_width_chars(48);
+                label
+            },
             subtitle: gtk::Label::builder()
                 .label("Select a track")
                 .xalign(0.0)
@@ -2678,6 +3981,7 @@ impl NowPlayingWidgets {
                 .unwrap_or_default()
         ));
         self.cover.set_icon_name(Some("audio-x-generic-symbolic"));
+        *self.current_cover_uri.borrow_mut() = None;
         self.media_stack.set_visible_child_name("cover");
         self.cover_toggle.set_active(true);
         self.enrichment_status
@@ -2759,6 +4063,7 @@ fn start_enrichment_result_poller(
                 }) => {
                     if now_playing.is_current_result(generation, &track_id) {
                         set_cover_image(&now_playing.cover, Some(&uri));
+                        *now_playing.current_cover_uri.borrow_mut() = Some(uri.clone());
                         now_playing
                             .enrichment_status
                             .set_label("Cover art ready. Looking up lyrics...");
@@ -2812,19 +4117,53 @@ fn start_player_event_poller(
                         state.duration = snapshot.duration;
                         update_seek_widgets(&mut state);
                         update_play_pause_button(&state);
+                        update_playback_mode_widgets(&state);
                     }
                     *now_playing.visualizer_levels.borrow_mut() = snapshot.levels;
                     now_playing.visualizer.queue_draw();
                     update_karaoke_line(&now_playing, snapshot.position);
                 }
                 Ok(PlaybackEvent::Ended) => {
-                    play_relative_track(
-                        1,
-                        Rc::clone(&player),
-                        Rc::clone(&playback_state),
-                        now_playing.clone(),
-                        status.clone(),
-                    );
+                    let (queue, next_index) = {
+                        let state = playback_state.borrow();
+                        (Rc::clone(&state.queue), end_of_track_index(&state))
+                    };
+                    if let Some(index) = next_index {
+                        play_track_at(
+                            queue,
+                            index,
+                            Rc::clone(&player),
+                            Rc::clone(&playback_state),
+                            now_playing.clone(),
+                            status.clone(),
+                        );
+                    } else {
+                        let _ = player.stop();
+                        let mut state = playback_state.borrow_mut();
+                        state.is_playing = false;
+                        state.position = Duration::ZERO;
+                        update_seek_widgets(&mut state);
+                        update_play_pause_button(&state);
+                        update_playback_mode_widgets(&state);
+                        refresh_track_store_current_state(&state);
+                        sync_upcoming_crossfade(&player, &state);
+                    }
+                }
+                Ok(PlaybackEvent::CrossfadeStarted) => {
+                    let (queue, next_index) = {
+                        let state = playback_state.borrow();
+                        (Rc::clone(&state.queue), end_of_track_index(&state))
+                    };
+                    if let Some(index) = next_index {
+                        sync_ui_for_current_track(
+                            Rc::clone(&queue),
+                            index,
+                            Rc::clone(&playback_state),
+                            &now_playing,
+                        );
+                        let state = playback_state.borrow();
+                        sync_upcoming_crossfade(&player, &state);
+                    }
                 }
                 Ok(PlaybackEvent::Error(message)) => {
                     status.set_label(&format!("Playback error: {message}"));
@@ -2920,40 +4259,85 @@ fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
 }
 
 fn handle_player_command(
-    playbin: &gstreamer::Element,
+    worker: &mut PlayerWorker,
     command: PlayerCommand,
     event_sender: &mpsc::Sender<PlaybackEvent>,
 ) {
     match command {
         PlayerCommand::Play(uri) => {
+            worker.crossfade = None;
+            worker.upcoming_uri = None;
+            worker.crossfade_duration = Duration::ZERO;
+            for slot in [&worker.primary.playbin, &worker.secondary.playbin] {
+                reset_playbin(slot);
+            }
+            let playbin = &worker.primary.playbin;
             if let Err(error) = playbin.set_state(gstreamer::State::Null) {
                 let _ = event_sender.send(PlaybackEvent::Error(format!(
                     "failed to reset playback pipeline: {error}"
                 )));
             }
             playbin.set_property("uri", &uri);
+            playbin.set_property("volume", 1.0_f64);
             if let Err(error) = playbin.set_state(gstreamer::State::Playing) {
                 let _ = event_sender.send(PlaybackEvent::Error(format!(
                     "failed to start playback: {error}"
                 )));
             }
+            worker.active_slot = Some(SlotId::Primary);
         }
         PlayerCommand::Pause => {
-            if let Err(error) = playbin.set_state(gstreamer::State::Paused) {
-                let _ = event_sender.send(PlaybackEvent::Error(format!(
-                    "failed to pause playback: {error}"
-                )));
+            if let Some(crossfade) = worker.crossfade.take() {
+                reset_playbin(&worker.slot(crossfade.fading_out).playbin);
+                worker
+                    .slot(crossfade.fading_in)
+                    .playbin
+                    .set_property("volume", 1.0_f64);
+            }
+            for slot in [&worker.primary.playbin, &worker.secondary.playbin] {
+                if let Err(error) = slot.set_state(gstreamer::State::Paused) {
+                    let _ = event_sender.send(PlaybackEvent::Error(format!(
+                        "failed to pause playback: {error}"
+                    )));
+                }
             }
         }
         PlayerCommand::Resume => {
-            if let Err(error) = playbin.set_state(gstreamer::State::Playing) {
+            let Some(active_playbin) = worker.active_playbin() else {
+                return;
+            };
+            if let Err(error) = active_playbin.set_state(gstreamer::State::Playing) {
                 let _ = event_sender.send(PlaybackEvent::Error(format!(
                     "failed to resume playback: {error}"
                 )));
             }
         }
+        PlayerCommand::Stop => {
+            worker.crossfade = None;
+            worker.upcoming_uri = None;
+            worker.crossfade_duration = Duration::ZERO;
+            worker.active_slot = None;
+            for slot in [&worker.primary.playbin, &worker.secondary.playbin] {
+                if let Err(error) = slot.set_state(gstreamer::State::Ready) {
+                    let _ = event_sender.send(PlaybackEvent::Error(format!(
+                        "failed to stop playback: {error}"
+                    )));
+                }
+                slot.set_property("volume", 1.0_f64);
+            }
+        }
         PlayerCommand::Seek(position) => {
-            if let Err(error) = playbin.seek_simple(
+            if let Some(crossfade) = worker.crossfade.take() {
+                reset_playbin(&worker.slot(crossfade.fading_out).playbin);
+                worker
+                    .slot(crossfade.fading_in)
+                    .playbin
+                    .set_property("volume", 1.0_f64);
+            }
+            let Some(active_playbin) = worker.active_playbin() else {
+                return;
+            };
+            if let Err(error) = active_playbin.seek_simple(
                 gstreamer::SeekFlags::FLUSH | gstreamer::SeekFlags::KEY_UNIT,
                 gstreamer::ClockTime::from_nseconds(position.as_nanos() as u64),
             ) {
@@ -2962,6 +4346,13 @@ fn handle_player_command(
                 )));
             }
         }
+        PlayerCommand::SetUpcoming {
+            uri,
+            crossfade_duration,
+        } => {
+            worker.upcoming_uri = uri;
+            worker.crossfade_duration = crossfade_duration;
+        }
     }
 }
 
@@ -2969,12 +4360,16 @@ fn clock_time_to_duration(time: gstreamer::ClockTime) -> Duration {
     Duration::from_nanos(time.nseconds())
 }
 
+fn clamp_crossfade_seconds(seconds: u8) -> u8 {
+    seconds.clamp(1, 12)
+}
+
 fn magnitude_db_to_ratio(db: f32) -> f32 {
     if !db.is_finite() {
         return 0.0;
     }
-    let normalized = ((db + 78.0) / 54.0).clamp(0.0, 1.0);
-    normalized.powf(1.25)
+    let normalized = ((db + 84.0) / 52.0).clamp(0.0, 1.0);
+    normalized.powf(1.08)
 }
 
 fn smooth_visualizer_levels(previous: &[f32], current: &[f32]) -> Vec<f32> {
@@ -2984,9 +4379,9 @@ fn smooth_visualizer_levels(previous: &[f32], current: &[f32]) -> Vec<f32> {
             let current_level = current.get(index).copied().unwrap_or(0.0);
             let previous_level = previous.get(index).copied().unwrap_or(0.0);
             if current_level >= previous_level {
-                previous_level * 0.28 + current_level * 0.72
+                previous_level * 0.12 + current_level * 0.88
             } else {
-                previous_level * 0.82 + current_level * 0.18
+                previous_level * 0.55 + current_level * 0.45
             }
         })
         .collect()
@@ -3057,7 +4452,7 @@ fn remap_raw_spectrum_to_visualizer(
         return vec![0.0; display_bands.max(VISUALIZER_BANDS)];
     }
 
-    let upper_hz = VISUALIZER_MAX_HZ.min(nyquist_hz.max(VISUALIZER_MIN_HZ + 1.0));
+    let upper_hz = nyquist_hz.max(VISUALIZER_MIN_HZ + 1.0) * 0.995;
     let hz_span = upper_hz / VISUALIZER_MIN_HZ;
 
     (0..display_bands)
@@ -3065,7 +4460,11 @@ fn remap_raw_spectrum_to_visualizer(
             let start_ratio = index as f32 / display_bands as f32;
             let end_ratio = (index + 1) as f32 / display_bands as f32;
             let start_hz = VISUALIZER_MIN_HZ * hz_span.powf(start_ratio);
-            let end_hz = VISUALIZER_MIN_HZ * hz_span.powf(end_ratio);
+            let end_hz = if index + 1 == display_bands {
+                upper_hz
+            } else {
+                VISUALIZER_MIN_HZ * hz_span.powf(end_ratio)
+            };
 
             let start_idx = frequency_to_spectrum_index(start_hz, nyquist_hz, raw.len());
             let mut end_idx = frequency_to_spectrum_index(end_hz, nyquist_hz, raw.len());
@@ -3087,8 +4486,16 @@ fn remap_raw_spectrum_to_visualizer(
                 .iter()
                 .map(|db| magnitude_db_to_ratio(*db))
                 .fold(0.0_f32, f32::max);
+            let energy = slice
+                .iter()
+                .map(|db| {
+                    let ratio = magnitude_db_to_ratio(*db);
+                    ratio * ratio
+                })
+                .sum::<f32>()
+                / slice.len() as f32;
             let emphasis = visualizer_band_emphasis(index, display_bands);
-            ((peak * 0.68 + avg * 0.32) * emphasis).clamp(0.0, 1.0)
+            ((peak * 0.54 + avg * 0.18 + energy.sqrt() * 0.28) * emphasis).clamp(0.0, 1.0)
         })
         .collect()
 }
@@ -3100,9 +4507,10 @@ fn frequency_to_spectrum_index(frequency_hz: f32, nyquist_hz: f32, raw_len: usiz
 
 fn visualizer_band_emphasis(index: usize, total: usize) -> f32 {
     let position = index as f32 / total.max(1) as f32;
-    let low_boost = 1.18 - (position * 0.22);
-    let presence_lift = 1.0 + (0.16 * (1.0 - ((position - 0.38).abs() / 0.38).clamp(0.0, 1.0)));
-    (low_boost * presence_lift).clamp(0.92, 1.24)
+    let low_boost = 1.08 - (position * 0.08);
+    let presence_lift = 1.0 + (0.11 * (1.0 - ((position - 0.42).abs() / 0.42).clamp(0.0, 1.0)));
+    let treble_lift = 1.0 + (0.14 * ((position - 0.72) / 0.28).clamp(0.0, 1.0));
+    (low_boost * presence_lift * treble_lift).clamp(0.94, 1.24)
 }
 
 fn rounded_rectangle(cr: &gtk::cairo::Context, x: f64, y: f64, width: f64, height: f64, r: f64) {
@@ -3178,10 +4586,12 @@ fn format_duration(duration: Duration) -> String {
 }
 
 fn load_ui_preferences(path: PathBuf) -> UiPreferences {
-    fs::read_to_string(path)
+    let mut preferences = fs::read_to_string(path)
         .ok()
         .and_then(|contents| serde_json::from_str::<UiPreferences>(&contents).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    preferences.crossfade_seconds = clamp_crossfade_seconds(preferences.crossfade_seconds);
+    preferences
 }
 
 fn save_ui_preferences(path: PathBuf, preferences: &UiPreferences) -> anyhow::Result<()> {
@@ -3847,17 +5257,25 @@ fn render_track_list(
 
     let tracks = Rc::new(tracks);
     {
-        let previous_track_id = playback_state.borrow().current_track_id.clone();
-        let current_index = previous_track_id
-            .as_deref()
-            .and_then(|track_id| tracks.iter().position(|track| track.id == track_id));
         let mut playback_state = playback_state.borrow_mut();
-        playback_state.queue = Rc::clone(&tracks);
-        playback_state.current_index = current_index;
-        if let Some(index) = current_index {
-            playback_state.current_track_id = tracks.get(index).map(|track| track.id.clone());
+        if playback_state.current_track_id.is_none() {
+            playback_state.current_track_id = playback_state.current_index.and_then(|index| {
+                playback_state
+                    .queue
+                    .get(index)
+                    .map(|track| track.id.clone())
+            });
+        }
+        playback_state.canonical_queue = Rc::clone(&tracks);
+        rebuild_effective_queue(&mut playback_state);
+        if let Some(index) = playback_state.current_index {
+            playback_state.current_track_id = playback_state
+                .queue
+                .get(index)
+                .map(|track| track.id.clone());
         }
         update_play_pause_button(&playback_state);
+        update_playback_mode_widgets(&playback_state);
     }
 
     let render_limit = tracks.len().min(MAX_RENDERED_TRACK_ROWS);
@@ -3908,22 +5326,14 @@ fn play_track_at(
 
     match player.play_uri(&track.file_uri) {
         Ok(()) => {
-            let mut state = playback_state.borrow_mut();
-            state.queue = queue;
-            state.current_index = Some(index);
-            state.current_track_id = Some(track.id.clone());
-            state.is_playing = true;
-            state.position = Duration::ZERO;
-            state.duration = track
-                .duration_secs
-                .map(|duration| Duration::from_secs(duration as u64));
-            state.is_seeking = false;
-            update_seek_widgets(&mut state);
-            update_play_pause_button(&state);
-            refresh_track_store_current_state(&state);
-            drop(state);
-
-            now_playing.start_track(&track);
+            sync_ui_for_current_track(
+                Rc::clone(&queue),
+                index,
+                Rc::clone(&playback_state),
+                &now_playing,
+            );
+            let state = playback_state.borrow();
+            sync_upcoming_crossfade(&player, &state);
             status.set_label("");
         }
         Err(error) => status.set_label(&format!("Could not play track: {error}")),
@@ -3943,17 +5353,8 @@ fn play_relative_track(
             status.set_label("No tracks loaded.");
             return;
         }
-
-        let target_index = if let Some(current_index) = state.current_index {
-            if step.is_negative() {
-                current_index.saturating_sub(step.unsigned_abs())
-            } else {
-                (current_index + step as usize).min(state.queue.len().saturating_sub(1))
-            }
-        } else if step.is_negative() {
-            0
-        } else {
-            0
+        let Some(target_index) = next_track_index(&state, step) else {
+            return;
         };
         (Rc::clone(&state.queue), target_index)
     };
@@ -3990,6 +5391,7 @@ fn toggle_play_pause(
                 let mut state = playback_state.borrow_mut();
                 state.is_playing = false;
                 update_play_pause_button(&state);
+                update_playback_mode_widgets(&state);
                 refresh_track_store_current_state(&state);
                 status.set_label("Paused.");
             }
@@ -4004,6 +5406,7 @@ fn toggle_play_pause(
                 let mut state = playback_state.borrow_mut();
                 state.is_playing = true;
                 update_play_pause_button(&state);
+                update_playback_mode_widgets(&state);
                 refresh_track_store_current_state(&state);
                 if let Some(index) = current_index.and_then(|index| queue.get(index).map(|_| index))
                 {
@@ -4033,6 +5436,215 @@ fn update_play_pause_button(state: &PlaybackUiState) {
     }
 }
 
+fn update_playback_mode_widgets(state: &PlaybackUiState) {
+    if let Some(button) = &state.shuffle_button {
+        let enabled = state.playback_mode == PlaybackMode::Shuffle;
+        if button.is_active() != enabled {
+            button.set_active(enabled);
+        }
+        button.set_tooltip_text(Some(if enabled {
+            "Shuffle enabled"
+        } else {
+            "Shuffle"
+        }));
+    }
+
+    if let Some(button) = &state.repeat_button {
+        match state.repeat_mode {
+            RepeatMode::Off => {
+                button.set_icon_name("media-playlist-repeat-symbolic");
+                button.remove_css_class("active");
+                button.set_tooltip_text(Some("Repeat off"));
+            }
+            RepeatMode::Queue => {
+                button.set_icon_name("media-playlist-repeat-symbolic");
+                button.add_css_class("active");
+                button.set_tooltip_text(Some("Repeat queue"));
+            }
+            RepeatMode::Track => {
+                button.set_icon_name("media-playlist-repeat-song-symbolic");
+                button.add_css_class("active");
+                button.set_tooltip_text(Some("Repeat track"));
+            }
+        }
+    }
+
+    if let Some(button) = &state.crossfade_button {
+        let enabled = state.crossfade_enabled;
+        if button.is_active() != enabled {
+            button.set_active(enabled);
+        }
+        let label = if enabled {
+            format!("Crossfade {}s", state.saved_crossfade_seconds)
+        } else {
+            "Crossfade".to_string()
+        };
+        button.set_label(&label);
+        button.set_tooltip_text(Some(if enabled {
+            "Crossfade enabled"
+        } else {
+            "Crossfade disabled"
+        }));
+    }
+}
+
+fn build_shuffled_queue(tracks: &[Track], current_track_id: Option<&str>) -> Vec<Track> {
+    let mut rng = rng();
+    let mut queue = tracks.to_vec();
+    if queue.is_empty() {
+        return queue;
+    }
+
+    if let Some(track_id) = current_track_id {
+        if let Some(index) = queue.iter().position(|track| track.id == track_id) {
+            let current = queue.remove(index);
+            queue.shuffle(&mut rng);
+            queue.insert(0, current);
+            return queue;
+        }
+    }
+
+    queue.shuffle(&mut rng);
+    queue
+}
+
+fn rebuild_effective_queue(state: &mut PlaybackUiState) {
+    let current_track_id = state.current_track_id.clone();
+    let queue = if state.playback_mode == PlaybackMode::Shuffle {
+        Rc::new(build_shuffled_queue(
+            state.canonical_queue.as_ref(),
+            current_track_id.as_deref(),
+        ))
+    } else {
+        Rc::clone(&state.canonical_queue)
+    };
+    state.current_index = current_track_id
+        .as_deref()
+        .and_then(|track_id| queue.iter().position(|track| track.id == track_id))
+        .or_else(|| (!queue.is_empty()).then_some(0));
+    state.queue = queue;
+}
+
+fn can_go_previous(state: &PlaybackUiState) -> bool {
+    if state.queue.is_empty() {
+        return false;
+    }
+    match state.current_index {
+        Some(index) if index > 0 => true,
+        Some(0) => state.repeat_mode == RepeatMode::Queue && state.queue.len() > 1,
+        None => !state.queue.is_empty(),
+        _ => false,
+    }
+}
+
+fn can_go_next(state: &PlaybackUiState) -> bool {
+    if state.queue.is_empty() {
+        return false;
+    }
+    match state.current_index {
+        Some(index) if index + 1 < state.queue.len() => true,
+        Some(_) => state.repeat_mode == RepeatMode::Queue && state.queue.len() > 1,
+        None => !state.queue.is_empty(),
+    }
+}
+
+fn next_repeat_mode(mode: RepeatMode) -> RepeatMode {
+    match mode {
+        RepeatMode::Off => RepeatMode::Queue,
+        RepeatMode::Queue => RepeatMode::Track,
+        RepeatMode::Track => RepeatMode::Off,
+    }
+}
+
+fn next_track_index(state: &PlaybackUiState, step: isize) -> Option<usize> {
+    if state.queue.is_empty() {
+        return None;
+    }
+
+    let current_index = state.current_index.unwrap_or(0);
+    if step.is_negative() {
+        let distance = step.unsigned_abs();
+        if current_index >= distance {
+            Some(current_index - distance)
+        } else if state.repeat_mode == RepeatMode::Queue {
+            Some(state.queue.len() - ((distance - current_index - 1) % state.queue.len()) - 1)
+        } else {
+            Some(0)
+        }
+    } else {
+        let target = current_index.saturating_add(step as usize);
+        if target < state.queue.len() {
+            Some(target)
+        } else if state.repeat_mode == RepeatMode::Queue {
+            Some(target % state.queue.len())
+        } else {
+            Some(state.queue.len().saturating_sub(1))
+        }
+    }
+}
+
+fn end_of_track_index(state: &PlaybackUiState) -> Option<usize> {
+    if state.queue.is_empty() {
+        return None;
+    }
+    match state.repeat_mode {
+        RepeatMode::Track => state.current_index.or(Some(0)),
+        RepeatMode::Queue => match state.current_index {
+            Some(index) => Some((index + 1) % state.queue.len()),
+            None => Some(0),
+        },
+        RepeatMode::Off => match state.current_index {
+            Some(index) if index + 1 < state.queue.len() => Some(index + 1),
+            Some(_) => None,
+            None => Some(0),
+        },
+    }
+}
+
+fn sync_upcoming_crossfade(player: &Rc<GstPlayer>, state: &PlaybackUiState) {
+    let crossfade_duration = if state.crossfade_enabled {
+        Duration::from_secs(clamp_crossfade_seconds(state.saved_crossfade_seconds) as u64)
+    } else {
+        Duration::ZERO
+    };
+    let upcoming_uri = if crossfade_duration.is_zero() {
+        None
+    } else {
+        end_of_track_index(state)
+            .and_then(|index| state.queue.get(index).map(|track| track.file_uri.clone()))
+    };
+    let _ = player.set_upcoming(upcoming_uri, crossfade_duration);
+}
+
+fn sync_ui_for_current_track(
+    queue: Rc<Vec<Track>>,
+    index: usize,
+    playback_state: Rc<RefCell<PlaybackUiState>>,
+    now_playing: &NowPlayingWidgets,
+) {
+    let Some(track) = queue.get(index).cloned() else {
+        return;
+    };
+
+    let mut state = playback_state.borrow_mut();
+    state.queue = queue;
+    state.current_index = Some(index);
+    state.current_track_id = Some(track.id.clone());
+    state.is_playing = true;
+    state.position = Duration::ZERO;
+    state.duration = track
+        .duration_secs
+        .map(|duration| Duration::from_secs(duration as u64));
+    state.is_seeking = false;
+    update_seek_widgets(&mut state);
+    update_play_pause_button(&state);
+    update_playback_mode_widgets(&state);
+    refresh_track_store_current_state(&state);
+    drop(state);
+
+    now_playing.start_track(&track);
+}
+
 fn refresh_track_store_current_state(state: &PlaybackUiState) {
     let Some(store) = &state.track_store else {
         return;
@@ -4050,22 +5662,21 @@ fn refresh_track_store_current_state(state: &PlaybackUiState) {
 }
 
 fn mini_player_bar(
+    repository: Rc<RefCell<CatalogRepository>>,
     player: Rc<GstPlayer>,
     playback_state: Rc<RefCell<PlaybackUiState>>,
     now_playing: NowPlayingWidgets,
     status: gtk::Label,
-) -> gtk::CenterBox {
-    let bar = gtk::CenterBox::builder()
+) -> gtk::Box {
+    let bar = gtk::Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(14)
         .margin_top(12)
         .margin_bottom(16)
         .margin_start(18)
         .margin_end(18)
+        .valign(Align::Center)
         .css_classes(["gmusic-bottom-bar"])
-        .build();
-
-    let controls = gtk::Box::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(8)
         .build();
 
     let previous = gtk::Button::builder()
@@ -4097,9 +5708,8 @@ fn mini_player_bar(
     let play_pause = gtk::Button::builder()
         .icon_name("media-playback-start-symbolic")
         .tooltip_text("Play")
-        .css_classes(["suggested-action", "circular", "gmusic-transport"])
+        .css_classes(["circular", "gmusic-transport", "gmusic-transport-primary"])
         .build();
-    playback_state.borrow_mut().play_pause_button = Some(play_pause.clone());
     {
         let player = Rc::clone(&player);
         let playback_state = Rc::clone(&playback_state);
@@ -4141,6 +5751,88 @@ fn mini_player_bar(
         });
     }
 
+    let shuffle = gtk::ToggleButton::builder()
+        .icon_name("media-playlist-shuffle-symbolic")
+        .tooltip_text("Shuffle")
+        .css_classes(["flat", "gmusic-mode-button"])
+        .build();
+    {
+        let player = Rc::clone(&player);
+        let playback_state = Rc::clone(&playback_state);
+        let status = status.clone();
+        shuffle.connect_toggled(move |button| {
+            let mut state = playback_state.borrow_mut();
+            let target_mode = if button.is_active() {
+                PlaybackMode::Shuffle
+            } else {
+                PlaybackMode::Sequential
+            };
+            if state.playback_mode == target_mode {
+                return;
+            }
+            state.playback_mode = target_mode;
+            rebuild_effective_queue(&mut state);
+            refresh_track_store_current_state(&state);
+            update_playback_mode_widgets(&state);
+            sync_upcoming_crossfade(&player, &state);
+            status.set_label(if state.playback_mode == PlaybackMode::Shuffle {
+                "Shuffle enabled."
+            } else {
+                "Shuffle disabled."
+            });
+        });
+    }
+
+    let repeat = gtk::Button::builder()
+        .icon_name("media-playlist-repeat-symbolic")
+        .tooltip_text("Repeat off")
+        .css_classes(["flat", "circular", "gmusic-mode-button"])
+        .build();
+    {
+        let player = Rc::clone(&player);
+        let playback_state = Rc::clone(&playback_state);
+        let status = status.clone();
+        repeat.connect_clicked(move |_| {
+            let mut state = playback_state.borrow_mut();
+            state.repeat_mode = next_repeat_mode(state.repeat_mode);
+            update_playback_mode_widgets(&state);
+            sync_upcoming_crossfade(&player, &state);
+            status.set_label(match state.repeat_mode {
+                RepeatMode::Off => "Repeat off.",
+                RepeatMode::Queue => "Repeat queue enabled.",
+                RepeatMode::Track => "Repeat track enabled.",
+            });
+        });
+    }
+
+    let crossfade = gtk::ToggleButton::builder()
+        .label("Crossfade")
+        .tooltip_text("Crossfade disabled")
+        .css_classes(["flat", "gmusic-crossfade-toggle"])
+        .build();
+    {
+        let player = Rc::clone(&player);
+        let playback_state = Rc::clone(&playback_state);
+        let status = status.clone();
+        crossfade.connect_toggled(move |button| {
+            let mut state = playback_state.borrow_mut();
+            if state.crossfade_enabled == button.is_active() {
+                return;
+            }
+            state.crossfade_enabled = button.is_active();
+            update_playback_mode_widgets(&state);
+            sync_upcoming_crossfade(&player, &state);
+            if state.crossfade_enabled {
+                status.set_label(&format!(
+                    "Crossfade enabled at {} seconds.",
+                    state.saved_crossfade_seconds
+                ));
+            } else {
+                status.set_label("Crossfade disabled.");
+            }
+        });
+    }
+
     let current_time = gtk::Label::builder()
         .label("0:00")
         .css_classes(["numeric", "dim-label"])
@@ -4161,44 +5853,80 @@ fn mini_player_bar(
         update_seek_widgets(&mut state);
     }
     {
+        let player = Rc::clone(&player);
         let playback_state = Rc::clone(&playback_state);
+        let now_playing = now_playing.clone();
         seek_scale.connect_change_value(move |_, _, value| {
             let mut state = playback_state.borrow_mut();
             state.is_seeking = true;
             state.position = Duration::from_secs_f64(value.max(0.0));
             update_seek_widgets(&mut state);
+            let target = state.position;
+            state.is_seeking = false;
+            drop(state);
+            if player.seek(target).is_ok() {
+                update_karaoke_line(&now_playing, target);
+            }
             glib::Propagation::Proceed
         });
     }
+
+    let transport_cluster = gtk::Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .valign(Align::Center)
+        .build();
+    transport_cluster.append(&previous);
+    transport_cluster.append(&play_pause);
+    transport_cluster.append(&next);
+
+    let trailing_controls = gtk::Box::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .valign(Align::Center)
+        .halign(Align::End)
+        .build();
+    trailing_controls.append(&repeat);
+    trailing_controls.append(&shuffle);
+    trailing_controls.append(&crossfade);
+
+    let playlist_button = gtk::Button::builder()
+        .icon_name("list-add-symbolic")
+        .tooltip_text("Add current track to playlist")
+        .css_classes(["flat", "circular", "gmusic-mode-button"])
+        .build();
     {
-        let player = Rc::clone(&player);
+        let repository = Rc::clone(&repository);
         let playback_state = Rc::clone(&playback_state);
-        let gesture = gtk::GestureClick::new();
-        gesture.connect_released(move |_, _, _, _| {
-            let mut state = playback_state.borrow_mut();
-            let target = state.position;
-            state.is_seeking = false;
-            let _ = player.seek(target);
+        let status = status.clone();
+        playlist_button.connect_clicked(move |button| {
+            let popover = build_now_playing_playlist_popover(
+                Rc::clone(&repository),
+                Rc::clone(&playback_state),
+                status.clone(),
+            );
+            popover.set_parent(button);
+            popover.popup();
         });
-        seek_scale.add_controller(gesture);
+    }
+    trailing_controls.append(&playlist_button);
+
+    {
+        let mut state = playback_state.borrow_mut();
+        state.play_pause_button = Some(play_pause.clone());
+        state.shuffle_button = Some(shuffle.clone());
+        state.repeat_button = Some(repeat.clone());
+        state.crossfade_button = Some(crossfade.clone());
+        update_seek_widgets(&mut state);
+        update_play_pause_button(&state);
+        update_playback_mode_widgets(&state);
     }
 
-    let transport = gtk::Box::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(10)
-        .valign(Align::Center)
-        .hexpand(true)
-        .margin_top(4)
-        .margin_bottom(4)
-        .build();
-    controls.append(&previous);
-    controls.append(&play_pause);
-    controls.append(&next);
-    transport.append(&controls);
-    transport.append(&current_time);
-    transport.append(&seek_scale);
-    transport.append(&duration);
-    bar.set_center_widget(Some(&transport));
+    bar.append(&transport_cluster);
+    bar.append(&current_time);
+    bar.append(&seek_scale);
+    bar.append(&duration);
+    bar.append(&trailing_controls);
     bar
 }
 
@@ -4319,6 +6047,7 @@ fn start_scan_job<F>(
     let (sender, receiver) = mpsc::channel();
     navigation.settings.add_button.set_sensitive(false);
     navigation.settings.rescan_button.set_sensitive(false);
+    navigation.settings.scan_box.set_visible(true);
     navigation.settings.scan_progress.set_fraction(0.0);
     navigation.settings.scan_progress.set_visible(true);
     navigation.settings.scan_status.set_label(&message);
@@ -4333,6 +6062,7 @@ fn start_scan_job<F>(
         match receiver.try_recv() {
             Ok(Ok(imported)) => {
                 navigation.settings.scan_progress.set_visible(false);
+                navigation.settings.scan_box.set_visible(false);
                 navigation.settings.add_button.set_sensitive(true);
                 navigation.settings.rescan_button.set_sensitive(true);
                 navigation
@@ -4353,12 +6083,18 @@ fn start_scan_job<F>(
                     Rc::clone(&repository),
                     navigation.clone(),
                     status.clone(),
-                    theme_preference_from_index(navigation.settings.appearance_row.selected()),
+                    &UiPreferences {
+                        theme_preference: theme_preference_from_index(
+                            navigation.settings.appearance_row.selected(),
+                        ),
+                        crossfade_seconds: navigation.settings.crossfade_spin.value() as u8,
+                    },
                 );
                 glib::ControlFlow::Break
             }
             Ok(Err(error)) => {
                 navigation.settings.scan_progress.set_visible(false);
+                navigation.settings.scan_box.set_visible(true);
                 navigation.settings.add_button.set_sensitive(true);
                 navigation.settings.rescan_button.set_sensitive(true);
                 navigation
@@ -4370,6 +6106,7 @@ fn start_scan_job<F>(
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 navigation.settings.scan_progress.set_visible(false);
+                navigation.settings.scan_box.set_visible(true);
                 navigation.settings.add_button.set_sensitive(true);
                 navigation.settings.rescan_button.set_sensitive(true);
                 navigation

@@ -542,6 +542,7 @@ dependencies = [
  "gstreamer",
  "gtk4",
  "libadwaita",
+ "rand",
  "reqwest",
  "serde",
  "serde_json",

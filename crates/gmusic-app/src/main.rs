@@ -7,7 +7,7 @@ const APP_ID: &str = "io.github.chryso.gmusic";
 
 fn main() -> glib::ExitCode {
     glib::set_application_name("GMusic");
-    glib::set_prgname(Some("GMusic"));
+    glib::set_prgname(Some(APP_ID));
     gstreamer::init().expect("failed to initialize gstreamer");
 
     let app = adw::Application::builder()
