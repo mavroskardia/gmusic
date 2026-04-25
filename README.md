@@ -1,24 +1,48 @@
 # GMusic
 
-GMusic is a GTK 4/libadwaita music player for GNOME, written in Rust. The project is structured around a persistent catalog, source adapters, and a playback controller so local files, mounted SMB/NAS shares, and DLNA libraries can share the same UI and queue model.
+GMusic is a GTK 4/libadwaita music player for GNOME, written in Rust. It focuses on a persistent local catalog, smooth GNOME integration, and a modern playback UI for large music libraries across local folders and mounted network shares.
 
-## Current State
+## Features
 
-This repository contains the initial application foundation:
+- Persistent SQLite-backed music catalog
+- Library scanning for local folders and mounted SMB/NAS shares
+- Global track search plus browsing by artists, albums, genres, decades, and playlists
+- Click-to-play library view with now playing state, seek bar, shuffle, repeat, and crossfade controls
+- Real playback with GStreamer, including automatic queue progression and end-of-track crossfade
+- Cover art lookup and caching
+- Lyrics lookup with local/online fallback, synced lyric parsing, and karaoke-style highlighting when timestamps are available
+- Manual playlist creation, rename, delete, add/remove track actions, and playlist playback
+- GNOME-aware GTK4/libadwaita UI with system/light/dark appearance support
+- MPRIS integration and GNOME media-key support for desktop playback controls
+- Built-in audio visualizer and now playing media toggle
 
-- `crates/gmusic-app`: GNOME application shell and minimal library dashboard
-- `crates/gmusic-core`: catalog models, SQLite repository, playback queue controller, source traits
-- `crates/gmusic-sources`: local filesystem, mounted SMB, and DLNA source adapter skeletons
+## Project Layout
 
-The first implementation includes demo seed data so the app opens with visible content before real source-management screens are added.
+- `crates/gmusic-app`: GTK/libadwaita application, playback worker, GNOME integration, and UI
+- `crates/gmusic-core`: catalog models, repository, browsing/search, lyrics persistence, and playlist storage
+- `crates/gmusic-sources`: source adapters for filesystem and mounted network sources
+
+## Running
+
+```sh
+cargo run -p gmusic-app
+```
+
+On first launch, open `Settings`, add one or more music folders, then rescan to build the library catalog.
 
 ## Development
 
 ```sh
 cargo fmt --all
-cargo test
 cargo check
-cargo run -p gmusic-app
+cargo test
 ```
 
-System packages for GTK 4, libadwaita, and GStreamer development headers are required.
+You will need system development packages for:
+
+- GTK 4
+- libadwaita
+- GStreamer and common playback plugins
+- SQLite build support
+
+On GNOME, GMusic exposes itself as `io.github.chryso.gmusic` and integrates with desktop media controls through MPRIS and GNOME media keys.
