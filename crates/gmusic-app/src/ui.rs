@@ -42,6 +42,9 @@ const GNOME_MEDIA_KEYS_NAME: &str = "org.gnome.SettingsDaemon.MediaKeys";
 const GNOME_MEDIA_KEYS_PATH: &str = "/org/gnome/SettingsDaemon/MediaKeys";
 const GNOME_MEDIA_KEYS_INTERFACE: &str = "org.gnome.SettingsDaemon.MediaKeys";
 const DESKTOP_SYNC_INTERVAL: Duration = Duration::from_millis(200);
+thread_local! {
+    static ACCENT_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+}
 const MPRIS_XML: &str = r#"
 <node>
   <interface name='org.mpris.MediaPlayer2'>
@@ -806,6 +809,58 @@ fn install_app_css() {
             transition: background 180ms ease-out, color 180ms ease-out;
         }
 
+        .gmusic-app button.suggested-action,
+        .gmusic-app splitbutton.suggested-action > button,
+        .gmusic-app viewswitcher button:checked,
+        .gmusic-app togglebutton.pill:checked,
+        .gmusic-app button.pill:checked,
+        .gmusic-app .gmusic-now-playing togglebutton.pill:checked,
+        .gmusic-app .gmusic-now-playing button.pill:checked,
+        .gmusic-app togglebutton.gmusic-media-pill:checked,
+        .gmusic-app button.gmusic-media-pill:checked {
+            background: var(--gmusic-accent-bg-color);
+            color: var(--gmusic-accent-fg-color);
+            border-color: color-mix(in srgb, var(--gmusic-accent-color) 30%, transparent);
+            background-image: none;
+            box-shadow: none;
+        }
+
+        .gmusic-app button.suggested-action:hover,
+        .gmusic-app splitbutton.suggested-action > button:hover,
+        .gmusic-app viewswitcher button:checked:hover,
+        .gmusic-app togglebutton.pill:checked:hover,
+        .gmusic-app button.pill:checked:hover,
+        .gmusic-app .gmusic-now-playing togglebutton.pill:checked:hover,
+        .gmusic-app .gmusic-now-playing button.pill:checked:hover,
+        .gmusic-app togglebutton.gmusic-media-pill:checked:hover,
+        .gmusic-app button.gmusic-media-pill:checked:hover {
+            background: color-mix(in srgb, var(--gmusic-accent-bg-color) 92%, white 8%);
+        }
+
+        .gmusic-app viewswitcher button:checked label,
+        .gmusic-app viewswitcher button:checked image,
+        .gmusic-app togglebutton.pill:checked label,
+        .gmusic-app togglebutton.pill:checked image,
+        .gmusic-app button.pill:checked label,
+        .gmusic-app button.pill:checked image,
+        .gmusic-app .gmusic-now-playing togglebutton.pill:checked label,
+        .gmusic-app .gmusic-now-playing togglebutton.pill:checked image,
+        .gmusic-app togglebutton.gmusic-media-pill:checked label,
+        .gmusic-app togglebutton.gmusic-media-pill:checked image,
+        .gmusic-app button.gmusic-media-pill:checked label,
+        .gmusic-app button.gmusic-media-pill:checked image {
+            color: inherit;
+        }
+
+        .gmusic-app .gmusic-media-pill {
+            background-image: none;
+        }
+
+        .gmusic-app .gmusic-transport-primary image,
+        .gmusic-app .gmusic-transport-primary label {
+            color: var(--gmusic-accent-fg-color);
+        }
+
         .gmusic-content {
             background: var(--window-bg-color);
         }
@@ -816,14 +871,14 @@ fn install_app_css() {
 
         .gmusic-now-playing {
             border-radius: 20px;
-            border: 1px solid color-mix(in srgb, var(--accent-color) 24%, transparent);
-            background: linear-gradient(135deg, color-mix(in srgb, var(--accent-bg-color) 14%, var(--card-bg-color)), var(--card-bg-color) 62%);
+            border: 1px solid color-mix(in srgb, var(--gmusic-accent-color) 24%, transparent);
+            background: linear-gradient(135deg, color-mix(in srgb, var(--gmusic-accent-bg-color) 14%, var(--card-bg-color)), var(--card-bg-color) 62%);
         }
 
         .gmusic-cover {
             border-radius: 16px;
-            background: color-mix(in srgb, var(--accent-bg-color) 14%, transparent);
-            color: var(--accent-color);
+            background: color-mix(in srgb, var(--gmusic-accent-bg-color) 14%, transparent);
+            color: var(--gmusic-accent-color);
         }
 
         .gmusic-visualizer {
@@ -912,16 +967,16 @@ fn install_app_css() {
         }
 
         .gmusic-track-list listview row:hover {
-            background: color-mix(in srgb, var(--accent-bg-color) 6%, transparent);
+            background: color-mix(in srgb, var(--gmusic-accent-bg-color) 6%, transparent);
         }
 
         .gmusic-track-cell.playing {
-            color: var(--accent-color);
+            color: var(--gmusic-accent-color);
             font-weight: 600;
         }
 
         .gmusic-playing-dot {
-            color: var(--accent-color);
+            color: var(--gmusic-accent-color);
         }
 
         .gmusic-mode-button,
@@ -967,7 +1022,7 @@ fn install_app_css() {
         .gmusic-seek-scale highlight {
             min-height: 4px;
             border-radius: 999px;
-            background: color-mix(in srgb, var(--accent-bg-color) 88%, white 8%);
+            background: color-mix(in srgb, var(--gmusic-accent-bg-color) 88%, white 8%);
         }
 
         .gmusic-seek-scale slider {
@@ -979,7 +1034,7 @@ fn install_app_css() {
         .gmusic-karaoke-line {
             font-weight: 700;
             font-size: 1.16em;
-            color: var(--accent-color);
+            color: var(--gmusic-accent-color);
             transition: opacity 220ms ease-out, color 220ms ease-out;
         }
 
@@ -1063,10 +1118,10 @@ fn install_app_css() {
         }
 
         .gmusic-theme-light .gmusic-bottom-bar .gmusic-transport-primary {
-            background: var(--accent-bg-color);
-            color: var(--accent-fg-color);
-            border: 1px solid color-mix(in srgb, var(--accent-color) 26%, transparent);
-            box-shadow: 0 8px 18px color-mix(in srgb, var(--accent-bg-color) 22%, transparent);
+            background: var(--gmusic-accent-bg-color);
+            color: var(--gmusic-accent-fg-color);
+            border: 1px solid color-mix(in srgb, var(--gmusic-accent-color) 26%, transparent);
+            box-shadow: 0 8px 18px color-mix(in srgb, var(--gmusic-accent-bg-color) 22%, transparent);
         }
 
         .gmusic-theme-light .gmusic-bottom-bar .gmusic-transport-secondary,
@@ -1080,9 +1135,9 @@ fn install_app_css() {
         .gmusic-theme-light .gmusic-bottom-bar .gmusic-mode-button.active,
         .gmusic-theme-light .gmusic-bottom-bar .gmusic-mode-button:checked,
         .gmusic-theme-light .gmusic-bottom-bar .gmusic-crossfade-toggle:checked {
-            background: color-mix(in srgb, var(--accent-bg-color) 14%, rgba(255, 255, 255, 0.96));
-            color: var(--accent-color);
-            border: 1px solid color-mix(in srgb, var(--accent-color) 22%, rgba(178, 161, 143, 0.3));
+            background: color-mix(in srgb, var(--gmusic-accent-bg-color) 14%, rgba(255, 255, 255, 0.96));
+            color: var(--gmusic-accent-color);
+            border: 1px solid color-mix(in srgb, var(--gmusic-accent-color) 22%, rgba(178, 161, 143, 0.3));
         }
 
         .gmusic-theme-dark {
@@ -1118,15 +1173,19 @@ fn install_app_css() {
             color: rgba(201, 210, 223, 0.82);
         }
 
-        .gmusic-theme-dark .gmusic-now-playing togglebutton {
+        .gmusic-theme-dark .gmusic-now-playing togglebutton,
+        .gmusic-theme-dark .gmusic-now-playing button.gmusic-media-pill {
             color: rgba(225, 232, 242, 0.92);
             background: rgba(53, 62, 78, 0.52);
             border: 1px solid rgba(105, 120, 145, 0.28);
         }
 
-        .gmusic-theme-dark .gmusic-now-playing togglebutton:checked {
-            background: color-mix(in srgb, var(--accent-bg-color) 80%, rgba(37, 44, 55, 0.92));
-            color: #ffffff;
+        .gmusic-theme-dark .gmusic-now-playing togglebutton:checked,
+        .gmusic-theme-dark .gmusic-now-playing button.gmusic-media-pill:checked {
+            background: var(--gmusic-accent-bg-color);
+            color: var(--gmusic-accent-fg-color);
+            border: 1px solid color-mix(in srgb, var(--gmusic-accent-color) 30%, transparent);
+            background-image: none;
         }
 
         .gmusic-theme-dark .gmusic-cover,
@@ -1185,7 +1244,7 @@ fn install_app_css() {
 
         .gmusic-theme-dark .gmusic-track-list .gmusic-track-cell.playing,
         .gmusic-theme-dark .gmusic-track-list .gmusic-playing-dot {
-            color: #82b1ff;
+            color: var(--gmusic-accent-color);
         }
 
         .gmusic-theme-dark .gmusic-track-list columnview header {
@@ -1282,10 +1341,10 @@ fn install_app_css() {
         }
 
         .gmusic-theme-dark .gmusic-bottom-bar .gmusic-transport-primary {
-            background: var(--accent-bg-color);
-            color: #ffffff;
-            border: 1px solid color-mix(in srgb, var(--accent-color) 34%, transparent);
-            box-shadow: 0 10px 22px color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
+            background: var(--gmusic-accent-bg-color);
+            color: var(--gmusic-accent-fg-color);
+            border: 1px solid color-mix(in srgb, var(--gmusic-accent-color) 34%, transparent);
+            box-shadow: 0 10px 22px color-mix(in srgb, var(--gmusic-accent-bg-color) 18%, transparent);
         }
 
         .gmusic-theme-dark .gmusic-bottom-bar .gmusic-transport-secondary,
@@ -1299,9 +1358,9 @@ fn install_app_css() {
         .gmusic-theme-dark .gmusic-bottom-bar .gmusic-mode-button.active,
         .gmusic-theme-dark .gmusic-bottom-bar .gmusic-mode-button:checked,
         .gmusic-theme-dark .gmusic-bottom-bar .gmusic-crossfade-toggle:checked {
-            background: color-mix(in srgb, var(--accent-bg-color) 24%, rgba(30, 35, 44, 0.96));
+            background: color-mix(in srgb, var(--gmusic-accent-bg-color) 24%, rgba(30, 35, 44, 0.96));
             color: #ffffff;
-            border: 1px solid color-mix(in srgb, var(--accent-color) 26%, rgba(92, 104, 121, 0.34));
+            border: 1px solid color-mix(in srgb, var(--gmusic-accent-color) 26%, rgba(92, 104, 121, 0.34));
         }
 
         .gmusic-theme-dark .gmusic-bottom-bar scale {
@@ -1316,7 +1375,7 @@ fn install_app_css() {
         }
 
         .gmusic-theme-dark .gmusic-bottom-bar scale highlight {
-            background: color-mix(in srgb, var(--accent-bg-color) 78%, rgba(96, 142, 218, 0.92));
+            background: color-mix(in srgb, var(--gmusic-accent-bg-color) 82%, var(--gmusic-accent-color));
             border-radius: 999px;
         }
 
@@ -3852,6 +3911,10 @@ impl NowPlayingWidgets {
             visualizer.set_draw_func(move |_, cr, width, height| {
                 let width = width as f64;
                 let height = height as f64;
+                let accent = current_gnome_accent_rgba();
+                let red = accent.red() as f64;
+                let green = accent.green() as f64;
+                let blue = accent.blue() as f64;
                 cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
                 let _ = cr.paint();
 
@@ -3868,7 +3931,7 @@ impl NowPlayingWidgets {
                     let bar_height = (height * clamped).max(if clamped > 0.0 { 4.0 } else { 0.0 });
                     let x = index as f64 * (bar_width + gap);
                     let y = height - bar_height;
-                    cr.set_source_rgba(0.16, 0.47, 0.96, 0.16 + clamped * 0.72);
+                    cr.set_source_rgba(red, green, blue, 0.16 + clamped * 0.72);
                     rounded_rectangle(cr, x, y, bar_width.max(6.0), bar_height, 8.0);
                     let _ = cr.fill();
                 }
@@ -3891,12 +3954,12 @@ impl NowPlayingWidgets {
 
         let cover_toggle = gtk::ToggleButton::builder()
             .label("Cover")
-            .css_classes(["pill"])
+            .css_classes(["pill", "gmusic-media-pill"])
             .active(true)
             .build();
         let visualizer_toggle = gtk::ToggleButton::builder()
             .label("Visualizer")
-            .css_classes(["pill"])
+            .css_classes(["pill", "gmusic-media-pill"])
             .build();
         visualizer_toggle.set_group(Some(&cover_toggle));
         {
@@ -4609,17 +4672,24 @@ fn apply_theme_preference(root: Option<&gtk::Widget>, preference: ThemePreferenc
         ThemePreference::Light => adw::ColorScheme::ForceLight,
         ThemePreference::Dark => adw::ColorScheme::ForceDark,
     });
+    refresh_accent_css();
     if let Some(root) = root {
         apply_theme_classes(root, preference, manager.is_dark());
     }
 }
 
 fn connect_system_theme_updates(root: &gtk::Widget, ui_preferences: Rc<RefCell<UiPreferences>>) {
-    let root = root.clone();
+    let dark_root = root.clone();
     adw::StyleManager::default().connect_dark_notify(move |manager| {
+        refresh_accent_css();
         if ui_preferences.borrow().theme_preference == ThemePreference::System {
-            apply_theme_classes(&root, ThemePreference::System, manager.is_dark());
+            apply_theme_classes(&dark_root, ThemePreference::System, manager.is_dark());
         }
+    });
+    let accent_root = root.clone();
+    adw::StyleManager::default().connect_accent_color_notify(move |_| {
+        refresh_accent_css();
+        accent_root.queue_draw();
     });
 }
 
@@ -4638,6 +4708,62 @@ fn apply_theme_classes(root: &gtk::Widget, preference: ThemePreference, is_dark:
         ThemePreference::System if is_dark => "gmusic-theme-dark",
         ThemePreference::System => "gmusic-theme-light",
     });
+}
+
+fn current_gnome_accent_rgba() -> gtk::gdk::RGBA {
+    let manager = adw::StyleManager::default();
+    manager.accent_color().to_standalone_rgba(manager.is_dark())
+}
+
+fn refresh_accent_css() {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+
+    let manager = adw::StyleManager::default();
+    let accent_color = manager.accent_color_rgba();
+    let accent_bg = manager.accent_color().to_standalone_rgba(manager.is_dark());
+    let accent_fg = if manager.is_dark() {
+        "rgba(255, 255, 255, 1.0)"
+    } else if accent_luminance(&accent_bg) > 0.62 {
+        "rgba(17, 19, 22, 1.0)"
+    } else {
+        "rgba(255, 255, 255, 1.0)"
+    };
+    let css = format!(
+        ".gmusic-app {{ --accent-color: {}; --accent-bg-color: {}; --accent-fg-color: {}; --gmusic-accent-color: {}; --gmusic-accent-bg-color: {}; --gmusic-accent-fg-color: {}; }}",
+        rgba_to_css(&accent_color),
+        rgba_to_css(&accent_bg),
+        accent_fg,
+        rgba_to_css(&accent_color),
+        rgba_to_css(&accent_bg),
+        accent_fg
+    );
+
+    ACCENT_PROVIDER.with(|provider| {
+        let mut provider = provider.borrow_mut();
+        let provider = provider.get_or_insert_with(gtk::CssProvider::new);
+        provider.load_from_string(&css);
+        gtk::style_context_add_provider_for_display(
+            &display,
+            provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+    });
+}
+
+fn rgba_to_css(rgba: &gtk::gdk::RGBA) -> String {
+    format!(
+        "rgba({:.0}, {:.0}, {:.0}, {:.4})",
+        rgba.red() * 255.0,
+        rgba.green() * 255.0,
+        rgba.blue() * 255.0,
+        rgba.alpha()
+    )
+}
+
+fn accent_luminance(rgba: &gtk::gdk::RGBA) -> f32 {
+    (0.2126 * rgba.red()) + (0.7152 * rgba.green()) + (0.0722 * rgba.blue())
 }
 
 fn theme_preference_to_index(preference: ThemePreference) -> u32 {
